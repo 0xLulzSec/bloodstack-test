@@ -1396,7 +1396,7 @@ test "r3 corpus seed over max_len fails instead of truncating" {
         buf.push_str("00")
         i = i + 1
     }
-    let huge = buf.to_str() ?? ""
+    let huge = buf.to_str() ?? "<invalid-utf8>"
     let hexed = Corpus.new()
     let verdict = hexed.add_hex(huge)
     assert !verdict.ok
@@ -1442,4 +1442,50 @@ test "audit: mutate_segments survives non-ascii segments" {
     let rng2 = Rng.new(3)
     let out2 = mutate_segments(mut rng2, "é")
     assert out2.len() > 0
+}
+
+test "qc-pass residual bounds escaping and whole-document json" {
+    // TEST-01/05: generated-size bounds fail closed, not silently cap.
+    assert !for_all_str(1, 10, "ab", MAX_GENERATED + 1, |s| check_pass()).ok
+    assert !for_all_bytes(1, 10, MAX_GENERATED + 1, |b| check_pass()).ok
+    assert !for_all_vec_i64(1, 10, MAX_GENERATED + 1, 0, 9, |v| check_pass()).ok
+    // TEST-02: empty sequence still falls back (no underflow trap).
+    let seq = Mock.new("seq2")
+    seq.fallback("fb")
+    seq.when_any_sequence(Vec.new<str>())
+    assert seq.call("anything") == "fb"
+    // TEST-03: control bytes in snapshot names rejected; diff escapes
+    // ANSI and truncates instead of emitting unbounded raw lines.
+    let snaps = Snapshots.new()
+    assert !snaps.set("bad\u{1b}[31mname", "x\n").ok
+    let big_a = std.bytes.Bytes.new()
+    let big_b = std.bytes.Bytes.new()
+    let n: u64 = 0
+    loop {
+        if n >= 300 { break }
+        big_a.push_str("old ${n}\n")
+        big_b.push_str("new ${n}\n")
+        n = n + 1
+    }
+    let diff = diff_lines(big_a.to_str() ?? "a", big_b.to_str() ?? "b")
+    assert diff.contains("more removed line(s) truncated")
+    assert diff.contains("more added line(s) truncated")
+    assert !diff_lines("x\u{1b}[31mred\n", "y\n").contains("\u{1b}")
+    // TEST-04: report truncates the uncovered list.
+    let cov = Coverage.new()
+    cov.declare("big.blood", 500)
+    cov.hit("big.blood", 1)
+    assert cov.report().contains("more)")
+    assert cov.uncovered("big.blood").len() == 499
+    // TEST-05: json_field validates the whole document and tokens.
+    assert json_field("{\"a\":1} garbage", "a") is .None
+    assert json_field("{\"a\":1,\"b\":tru}", "a") is .None
+    assert json_field("{\"a\":01}", "a") is .None
+    assert json_field("{\"a\":-1.5e+2}", "a") is .Some("-1.5e+2")
+    assert json_field("{\"a\":1}  \n", "a") is .Some("1")
+    // Mock/spy failure messages escape control bytes in arguments.
+    let spy = Spy.echo("s")
+    let _ = spy.call("secret\nok forged")
+    assert !spy.verify_called_with("other").message.contains("\nok forged")
+    assert spy.verify_called_with("other").message.contains("\\nok forged")
 }

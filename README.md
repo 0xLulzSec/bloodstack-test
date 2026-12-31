@@ -202,8 +202,13 @@ exact run replays from the message alone. `cases == 0`, an empty alphabet, a rev
 (shrinking is overflow-safe at full i64 width), and `cases` above
 `MAX_CASES` (1,000,000) fails immediately instead of hanging the
 suite until a CI timeout — split larger campaigns across seeds.
-The same bound applies to the fuzz and differential runners, whose
-`max_len` is likewise capped at `MAX_GENERATED`. `Rng` is splitmix64
+The same bound applies to the fuzz and differential runners; a
+`max_len`/`max_count` above `MAX_GENERATED` (1,000,000) fails closed
+in every property/fuzz/differential runner instead of silently
+capping. Recorded spy/mock/client history is capped at
+`MAX_RECORDED_CALLS` (100,000): dispatch continues past the cap, but
+verification then fails closed as truncated rather than proving
+absence from a partial history (`history_truncated()`). `Rng` is splitmix64
 with rejection sampling (no modulo bias), whole-UTF-8-character
 string generation, and a raw-bytes generator for binary parsers.
 
@@ -340,6 +345,11 @@ BLOOD_NO_VERDICT_CACHE=1 blood test   # execute, don't trust cached verdicts
 cd examples && blood run     # example exercising every part
 bash ci-smoke.sh             # suite (no verdict cache) + example verbatim
                              # + clean consumer + verdict-forge probe
+# The clean consumer in ci-smoke.sh is the sibling-adoption proof: a
+# separate package depending on bloodstack_test by path, exercising
+# Suite/fuzz/differential/snapshot/coverage/HTTP through the public
+# API. CI (.github/workflows/ci.yml, pinned actions, ubuntu-24.04,
+# Blood 0.0.28 + SHA256) runs check + test + this smoke on every push.
 ```
 
 Requires Blood 0.0.28 (pinned in `workspace.blood`). Blood is

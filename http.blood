@@ -146,8 +146,23 @@ fn percent_encode(text: str) -> str {
 }
 
 fn hex_digit_upper(nibble: u64) -> str {
-    let digits = "0123456789ABCDEF"
-    digits[nibble..nibble + 1].clone()
+    if nibble == 0 { return "0".clone() }
+    if nibble == 1 { return "1".clone() }
+    if nibble == 2 { return "2".clone() }
+    if nibble == 3 { return "3".clone() }
+    if nibble == 4 { return "4".clone() }
+    if nibble == 5 { return "5".clone() }
+    if nibble == 6 { return "6".clone() }
+    if nibble == 7 { return "7".clone() }
+    if nibble == 8 { return "8".clone() }
+    if nibble == 9 { return "9".clone() }
+    if nibble == 10 { return "A".clone() }
+    if nibble == 11 { return "B".clone() }
+    if nibble == 12 { return "C".clone() }
+    if nibble == 13 { return "D".clone() }
+    if nibble == 14 { return "E".clone() }
+    if nibble == 15 { return "F".clone() }
+    "0".clone()
 }
 
 pub fn get_request(path: str) -> Request { Request.new("GET", path) }
@@ -303,6 +318,7 @@ pub struct Client {
     priv handler: fn (move Request) -> Response
     priv routes: Vec<Route>
     priv use_routes: bool
+    priv truncated: bool
 }
 
 fn not_found_handler(move req: Request) -> Response {
@@ -315,6 +331,7 @@ pub fn Client.with_handler(handler: fn (move Request) -> Response) -> Client {
         handler: handler,
         routes: Vec.new<Route>(),
         use_routes: false,
+        truncated: false,
     }
 }
 
@@ -328,6 +345,7 @@ pub fn Client.with_routes() -> Client {
         handler: not_found_handler,
         routes: Vec.new<Route>(),
         use_routes: true,
+        truncated: false,
     }
 }
 
@@ -341,7 +359,11 @@ pub fn Client.route(mut c: Client, method: str, pattern: str, status: u64, body:
 }
 
 pub fn Client.send(mut c: Client, req: Request) -> Response {
-    c.history.push(req.clone())
+    if c.history.len() >= MAX_RECORDED_CALLS {
+        c.truncated = true
+    } else {
+        c.history.push(req.clone())
+    }
     if c.use_routes {
         return c.dispatch(req)
     }
@@ -440,11 +462,13 @@ pub fn Client.delete(mut c: Client, path: str) -> Response {
 }
 
 pub fn Client.request_count(c: Client) -> u64 { c.history.len() }
+pub fn Client.history_truncated(c: Client) -> bool { c.truncated }
 
 // Clear recorded history for the next test; handler/routes (the
 // client's shape) are kept.
 pub fn Client.reset(mut c: Client) {
     c.history = Vec.new<Request>()
+    c.truncated = false
 }
 
 pub fn Client.last_request(c: Client) -> Option<Request> {
@@ -469,7 +493,10 @@ pub fn Client.verify_requested(c: Client, method: str, path: str) -> Check {
         }
         i = i + 1
     }
-    check_fail("client: expected a ${method} ${path} request among ${c.history.len()} sent")
+    if c.truncated {
+        return check_fail("client: expected a ${escape_str(method)} ${escape_str(path)} request; history truncated at MAX_RECORDED_CALLS=${MAX_RECORDED_CALLS}, absence unprovable")
+    }
+    check_fail("client: expected a ${escape_str(method)} ${escape_str(path)} request among ${c.history.len()} sent")
 }
 
 fn query_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
@@ -492,7 +519,7 @@ pub fn expect_status(resp: Response, expected: u64, label: str) -> Check {
     if resp.status == expected {
         check_pass()
     } else {
-        check_fail("${label}: expected status ${expected}, got ${resp.status} with body \"${resp.body}\"")
+        check_fail("${label}: expected status ${expected}, got ${resp.status} with body \"${escape_str(resp.body)}\"")
     }
 }
 
@@ -500,7 +527,7 @@ pub fn expect_success(resp: Response, label: str) -> Check {
     if resp.is_success() {
         check_pass()
     } else {
-        check_fail("${label}: expected a 2xx status, got ${resp.status} with body \"${resp.body}\"")
+        check_fail("${label}: expected a 2xx status, got ${resp.status} with body \"${escape_str(resp.body)}\"")
     }
 }
 
@@ -551,7 +578,13 @@ pub fn json_field(body: str, field: str) -> Option<str> {
     let i = json_skip_ws(body, 0)
     if i >= body.len() || body.byte(i) != 123 { return .None }
     i = json_skip_ws(body, i + 1)
-    if i < body.len() && body.byte(i) == 125 { return .None }
+    if i < body.len() && body.byte(i) == 125 {
+        // Empty object: still require nothing but whitespace after it.
+        if json_skip_ws(body, i + 1) != body.len() { return .None }
+        return .None
+    }
+    let found = "".clone()
+    let have_found = false
     loop {
         if i >= body.len() || body.byte(i) != 34 { return .None }
         let key_end = json_string_end(body, i)
@@ -583,16 +616,64 @@ pub fn json_field(body: str, field: str) -> Option<str> {
             }
             if j == i { return .None }
             value = body[i..j].clone()
+            if !json_token_valid(value) { return .None }
             i = j
         }
-        if key == field { return .Some(value) }
+        if key == field && !have_found {
+            found = value.clone()
+            have_found = true
+        }
         i = json_skip_ws(body, i)
         if i < body.len() && body.byte(i) == 44 {
             i = json_skip_ws(body, i + 1)
             continue
         }
+        if i < body.len() && body.byte(i) == 125 {
+            // Whole document must be well-formed: trailing junk or a
+            // malformed later field invalidates an earlier match.
+            if json_skip_ws(body, i + 1) != body.len() { return .None }
+            if have_found { return .Some(found) }
+            return .None
+        }
         return .None
     }
+}
+
+// true/false/null or a JSON number (no leading zeros, fraction and
+// exponent need digits). Anything else is malformed, not a value.
+fn json_token_valid(token: str) -> bool {
+    if token == "true" || token == "false" || token == "null" { return true }
+    let i: u64 = 0
+    if i < token.len() && token.byte(i) == 45 { i = i + 1 }
+    if i >= token.len() { return false }
+    if token.byte(i) == 48 {
+        i = i + 1
+    } else if token.byte(i) >= 49 && token.byte(i) <= 57 {
+        loop {
+            if i >= token.len() || token.byte(i) < 48 || token.byte(i) > 57 { break }
+            i = i + 1
+        }
+    } else {
+        return false
+    }
+    if i < token.len() && token.byte(i) == 46 {
+        i = i + 1
+        if i >= token.len() || token.byte(i) < 48 || token.byte(i) > 57 { return false }
+        loop {
+            if i >= token.len() || token.byte(i) < 48 || token.byte(i) > 57 { break }
+            i = i + 1
+        }
+    }
+    if i < token.len() && (token.byte(i) == 101 || token.byte(i) == 69) {
+        i = i + 1
+        if i < token.len() && (token.byte(i) == 43 || token.byte(i) == 45) { i = i + 1 }
+        if i >= token.len() || token.byte(i) < 48 || token.byte(i) > 57 { return false }
+        loop {
+            if i >= token.len() || token.byte(i) < 48 || token.byte(i) > 57 { break }
+            i = i + 1
+        }
+    }
+    i == token.len()
 }
 
 fn json_skip_ws(body: str, from: u64) -> u64 {
@@ -726,7 +807,7 @@ fn json_string_value(body: str, from: u64, end: u64) -> str {
             i = i + 2
         }
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 // Index just past the balanced {}/[] value starting at `from`,

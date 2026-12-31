@@ -145,7 +145,7 @@ pub fn Rng.string(mut r: Rng, alphabet: str, max_len: u64) -> str {
         buf.push_str(chars[r.u64_below(chars.len())])
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 // Raw bytes: the generator binary parsers (framing, WAL, MO, ...)
@@ -195,8 +195,23 @@ pub fn Rng.shuffled_str(mut r: Rng, items: Vec<str>) -> Vec<str> {
 // ---------- replayable rendering ----------
 
 fn hex_digit(nibble: u64) -> str {
-    let digits = "0123456789abcdef"
-    digits[nibble..nibble + 1].clone()
+    if nibble == 0 { return "0".clone() }
+    if nibble == 1 { return "1".clone() }
+    if nibble == 2 { return "2".clone() }
+    if nibble == 3 { return "3".clone() }
+    if nibble == 4 { return "4".clone() }
+    if nibble == 5 { return "5".clone() }
+    if nibble == 6 { return "6".clone() }
+    if nibble == 7 { return "7".clone() }
+    if nibble == 8 { return "8".clone() }
+    if nibble == 9 { return "9".clone() }
+    if nibble == 10 { return "a".clone() }
+    if nibble == 11 { return "b".clone() }
+    if nibble == 12 { return "c".clone() }
+    if nibble == 13 { return "d".clone() }
+    if nibble == 14 { return "e".clone() }
+    if nibble == 15 { return "f".clone() }
+    "0".clone()
 }
 
 pub fn bytes_hex(data: Vec<u8>) -> str {
@@ -209,7 +224,7 @@ pub fn bytes_hex(data: Vec<u8>) -> str {
         buf.push_str(hex_digit(b & 15))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 // Escape a string so a counterexample can be copied back verbatim:
@@ -239,7 +254,7 @@ pub fn escape_str(text: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 pub fn vec_i64_str(values: Vec<i64>) -> str {
@@ -357,6 +372,9 @@ pub fn for_all_str(seed: u64, cases: u64, alphabet: str, max_len: u64, property:
     if max_len == 0 {
         return check_fail("property vacuous (seed ${seed}): max_len=0 generates only \"\"")
     }
+    if max_len > MAX_GENERATED {
+        return check_fail("property max_len=${max_len} exceeds MAX_GENERATED=${MAX_GENERATED} (seed ${seed})")
+    }
     let rng = Rng.new(seed)
     let i: u64 = 0
     loop {
@@ -421,6 +439,9 @@ pub fn for_all_vec_i64(seed: u64, cases: u64, max_count: u64, lo: i64, hi: i64, 
     if max_count == 0 {
         return check_fail("property vacuous (seed ${seed}): max_count=0 generates only []")
     }
+    if max_count > MAX_GENERATED {
+        return check_fail("property max_count=${max_count} exceeds MAX_GENERATED=${MAX_GENERATED} (seed ${seed})")
+    }
     if lo > hi {
         return check_fail("property vacuous (seed ${seed}): empty range [${lo}, ${hi}] generates only ${lo}")
     }
@@ -479,6 +500,9 @@ pub fn for_all_bytes(seed: u64, cases: u64, max_len: u64, property: (Vec<u8>) ->
     if !bound.ok { return bound }
     if max_len == 0 {
         return check_fail("property vacuous (seed ${seed}): max_len=0 generates only empty bytes")
+    }
+    if max_len > MAX_GENERATED {
+        return check_fail("property max_len=${max_len} exceeds MAX_GENERATED=${MAX_GENERATED} (seed ${seed})")
     }
     let rng = Rng.new(seed)
     let i: u64 = 0

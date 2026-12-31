@@ -326,7 +326,7 @@ fn one_line(text: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 pub fn Suite.passed_count(s: Suite) -> u64 { s.passed }
@@ -498,7 +498,7 @@ pub fn Suite.report(s: Suite) -> str {
         buf.push_str("FAIL unclosed group(s): ${one_line(std.text.join(s.groups, " > "))}\n")
     }
     buf.push_str("${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped, ${s.filtered} filtered\n")
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 // ---------- fixtures ----------

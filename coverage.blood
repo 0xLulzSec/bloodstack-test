@@ -66,6 +66,7 @@ fn max_hit_line(entry: FileCoverage) -> u64 {
 // a hostile or mistaken total (e.g. 10^12) must not turn a report
 // into an unbounded allocation. Real files are far below this.
 pub const MAX_COVERAGE_LINES: u64 = 1000000
+pub const MAX_COVERAGE_FILES: u64 = 10000
 
 // Register a file. Re-declaring may only grow the total, and never
 // below the highest line already hit. Totals above
@@ -83,6 +84,7 @@ pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
         c.files.insert(file.clone(), entry)
         return
     }
+    if c.order.len() >= MAX_COVERAGE_FILES { return }
     c.order.push(file.clone())
     c.files.insert(file.clone(), FileCoverage {
             file: file.clone(),
@@ -136,6 +138,7 @@ fn Coverage.record_branch_key(mut c: Coverage, file: str, key: str, taken: bool)
         if entry.branch_keys[i] == key { return }
         i = i + 1
     }
+    if entry.branches_total >= MAX_COVERAGE_LINES { return }
     entry.branch_keys.push(key.clone())
     entry.branches_total = entry.branches_total + 1
     if taken { entry.branches_taken = entry.branches_taken + 1 }
@@ -383,12 +386,23 @@ pub fn Coverage.report(c: Coverage) -> str {
         buf.push_str("${one_line(file)}: ${format_percent(c.percent(file))}% lines (${c.lines_hit(file)}/${c.lines_total(file)}), ${format_percent(c.branch_percent(file))}% branches\n")
         let uncovered = c.uncovered(file)
         if !uncovered.is_empty() {
-            buf.push_str("  uncovered: ${join_u64(uncovered, ", ")}\n")
+            if uncovered.len() > 100 {
+                let head = Vec.new<u64>()
+                let hi: u64 = 0
+                loop {
+                    if hi >= 100 { break }
+                    head.push(uncovered[hi])
+                    hi = hi + 1
+                }
+                buf.push_str("  uncovered: ${join_u64(head, ", ")}, ... (${uncovered.len() - 100} more)\n")
+            } else {
+                buf.push_str("  uncovered: ${join_u64(uncovered, ", ")}\n")
+            }
         }
         i = i + 1
     }
     buf.push_str("overall: ${format_percent(c.overall_percent())}%\n")
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 fn join_u64(values: Vec<u64>, sep: str) -> str {
@@ -415,7 +429,7 @@ pub fn Coverage.report_json(c: Coverage) -> str {
         i = i + 1
     }
     buf.push_str("]}")
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 fn branch_taken_of(c: Coverage, file: str) -> u64 {
@@ -461,5 +475,5 @@ fn json_escape(text: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }

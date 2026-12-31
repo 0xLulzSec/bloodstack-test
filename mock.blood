@@ -9,6 +9,19 @@ namespace bloodstack_test
 // that records calls no stub matched. Both verify through Check values,
 // so verification failures read like assertion failures.
 
+pub const MAX_RECORDED_CALLS: u64 = 100000
+
+fn escaped_join(items: Vec<str>) -> str {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= items.len() { break }
+        out.push(escape_str(items[i]))
+        i = i + 1
+    }
+    std.text.join(out, ", ")
+}
+
 pub struct Call {
     pub arg: str
     pub reply: str
@@ -21,11 +34,12 @@ pub struct Spy {
     // Recorded calls are private: they can only be produced by
     // call(), never forged to satisfy a verification.
     priv calls: Vec<Call>
+    priv truncated: bool
     priv handler: fn (str) -> str
 }
 
 pub fn Spy.new(name: str, handler: fn (str) -> str) -> Spy {
-    Spy { name: name.clone(), calls: Vec.new<Call>(), handler: handler }
+    Spy { name: name.clone(), calls: Vec.new<Call>(), truncated: false, handler: handler }
 }
 
 // A spy that echoes its argument back unchanged.
@@ -36,11 +50,16 @@ pub fn Spy.echo(name: str) -> Spy {
 pub fn Spy.call(mut s: Spy, arg: str) -> str {
     let handler = s.handler
     let reply = handler(arg)
-    s.calls.push(Call { arg: arg.clone(), reply: reply.clone() })
+    if s.calls.len() >= MAX_RECORDED_CALLS {
+        s.truncated = true
+    } else {
+        s.calls.push(Call { arg: arg.clone(), reply: reply.clone() })
+    }
     reply
 }
 
 pub fn Spy.call_count(s: Spy) -> u64 { s.calls.len() }
+pub fn Spy.history_truncated(s: Spy) -> bool { s.truncated }
 
 pub fn Spy.args(s: Spy) -> Vec<str> {
     let out = Vec.new<str>()
@@ -80,40 +99,46 @@ pub fn Spy.times_called_with(s: Spy, arg: str) -> u64 {
 }
 
 pub fn Spy.verify_times(s: Spy, expected: u64) -> Check {
+    if s.truncated { return check_fail("spy ${escape_str(s.name)}: call history truncated at MAX_RECORDED_CALLS=${MAX_RECORDED_CALLS}; verification would be incomplete") }
     expect_eq_u64(s.calls.len(), expected, "spy ${s.name} call count")
 }
 
 pub fn Spy.verify_called_with(s: Spy, arg: str) -> Check {
+    if s.truncated && !s.called_with(arg) { return check_fail("spy ${escape_str(s.name)}: call history truncated; cannot prove absence") }
     if s.called_with(arg) {
         check_pass()
     } else {
-        check_fail("spy ${s.name}: expected a call with \"${arg}\", calls were [${std.text.join(s.args(), ", ")}]")
+        check_fail("spy ${escape_str(s.name)}: expected a call with \"${escape_str(arg)}\", calls were [${escaped_join(s.args())}]")
     }
 }
 
 pub fn Spy.verify_never_called_with(s: Spy, arg: str) -> Check {
+    if s.truncated { return check_fail("spy ${escape_str(s.name)}: call history truncated; cannot prove never-called") }
     if !s.called_with(arg) {
         check_pass()
     } else {
-        check_fail("spy ${s.name}: expected no call with \"${arg}\", calls were [${std.text.join(s.args(), ", ")}]")
+        check_fail("spy ${escape_str(s.name)}: expected no call with \"${escape_str(arg)}\", calls were [${escaped_join(s.args())}]")
     }
 }
 
 pub fn Spy.verify_never_called(s: Spy) -> Check {
+    if s.truncated { return check_fail("spy ${escape_str(s.name)}: call history truncated") }
     if s.calls.is_empty() {
         check_pass()
     } else {
-        check_fail("spy ${s.name}: expected no calls, got ${s.calls.len()} [${std.text.join(s.args(), ", ")}]")
+        check_fail("spy ${escape_str(s.name)}: expected no calls, got ${s.calls.len()} [${escaped_join(s.args())}]")
     }
 }
 
 // The recorded arguments equal `expected` exactly, in order.
 pub fn Spy.verify_order(s: Spy, expected: Vec<str>) -> Check {
+    if s.truncated { return check_fail("spy ${escape_str(s.name)}: call history truncated; order unverifiable") }
     expect_vec_eq_str(s.args(), expected, "spy ${s.name} call order")
 }
 
 // `expected` appears as a subsequence of the recorded arguments.
 pub fn Spy.verify_subsequence(s: Spy, expected: Vec<str>) -> Check {
+    if s.truncated { return check_fail("spy ${escape_str(s.name)}: call history truncated; subsequence unverifiable") }
     if expected.is_empty() {
         return check_fail("spy ${s.name}: empty subsequence is vacuous (it matches every call history)")
     }
@@ -127,12 +152,13 @@ pub fn Spy.verify_subsequence(s: Spy, expected: Vec<str>) -> Check {
     if at >= expected.len() {
         check_pass()
     } else {
-        check_fail("spy ${s.name}: expected subsequence [${std.text.join(expected, ", ")}] within [${std.text.join(s.args(), ", ")}]")
+        check_fail("spy ${escape_str(s.name)}: expected subsequence [${escaped_join(expected)}] within [${escaped_join(s.args())}]")
     }
 }
 
 pub fn Spy.reset(mut s: Spy) {
     s.calls = Vec.new<Call>()
+    s.truncated = false
 }
 
 // ---------- mock ----------
@@ -157,6 +183,7 @@ pub struct Mock {
     priv stubs: Vec<Stub>
     priv fallback: str
     priv strict: bool
+    priv truncated: bool
     priv expectations: Vec<(str, u64)>
 }
 
@@ -168,6 +195,7 @@ pub fn Mock.new(name: str) -> Mock {
         stubs: Vec.new<Stub>(),
         fallback: "".clone(),
         strict: false,
+        truncated: false,
         expectations: Vec.new<(str, u64)>(),
     }
 }
@@ -242,7 +270,11 @@ fn stub_matches(stub: Stub, arg: str) -> bool {
 
 pub fn Mock.call(mut m: Mock, arg: str) -> str {
     let reply = m.dispatch(arg)
-    m.calls.push(Call { arg: arg.clone(), reply: reply.clone() })
+    if m.calls.len() >= MAX_RECORDED_CALLS {
+        m.truncated = true
+    } else {
+        m.calls.push(Call { arg: arg.clone(), reply: reply.clone() })
+    }
     reply
 }
 
@@ -261,11 +293,14 @@ fn Mock.dispatch(mut m: Mock, arg: str) -> str {
         }
         i = i + 1
     }
-    if m.strict { m.unexpected.push(arg.clone()) }
+    if m.strict {
+        if m.unexpected.len() >= MAX_RECORDED_CALLS { m.truncated = true } else { m.unexpected.push(arg.clone()) }
+    }
     m.fallback.clone()
 }
 
 pub fn Mock.call_count(m: Mock) -> u64 { m.calls.len() }
+pub fn Mock.history_truncated(m: Mock) -> bool { m.truncated }
 
 pub fn Mock.times_called_with(m: Mock, arg: str) -> u64 {
     let n: u64 = 0
@@ -287,6 +322,7 @@ pub fn Mock.expect_times(mut m: Mock, arg: str, times: u64) {
 // All declared expectations hold, every stub was used at least once, and
 // (in strict mode) no call went unmatched.
 pub fn Mock.verify(m: Mock) -> Check {
+    if m.truncated { return check_fail("mock ${escape_str(m.name)}: call history truncated at MAX_RECORDED_CALLS=${MAX_RECORDED_CALLS}; verification would be incomplete") }
     if m.expectations.is_empty() && m.stubs.is_empty() && !m.strict {
         return check_fail("mock ${m.name}: verify() with no expectations, stubs, or strict mode is vacuous (declare what must happen first)")
     }
@@ -297,7 +333,7 @@ pub fn Mock.verify(m: Mock) -> Check {
         let want = m.expectations[i].1
         let got = m.times_called_with(arg)
         if got != want {
-            return check_fail("mock ${m.name}: expected ${want} call(s) with \"${arg}\", got ${got}")
+            return check_fail("mock ${escape_str(m.name)}: expected ${want} call(s) with \"${escape_str(arg)}\", got ${got}")
         }
         i = i + 1
     }
@@ -305,12 +341,12 @@ pub fn Mock.verify(m: Mock) -> Check {
     loop {
         if j >= m.stubs.len() { break }
         if m.stubs[j].used == 0 {
-            return check_fail("mock ${m.name}: stub for \"${m.stubs[j].pattern}\" was never used")
+            return check_fail("mock ${escape_str(m.name)}: stub for \"${escape_str(m.stubs[j].pattern)}\" was never used")
         }
         j = j + 1
     }
     if !m.unexpected.is_empty() {
-        return check_fail("mock ${m.name}: unmatched calls [${std.text.join(m.unexpected, ", ")}]")
+        return check_fail("mock ${escape_str(m.name)}: unmatched calls [${escaped_join(m.unexpected)}]")
     }
     check_pass()
 }
@@ -325,6 +361,7 @@ pub fn Mock.reset(mut m: Mock) {
     m.unexpected = Vec.new<str>()
     m.expectations = Vec.new<(str, u64)>()
     m.strict = false
+    m.truncated = false
     m.fallback = "".clone()
     let i: u64 = 0
     loop {
