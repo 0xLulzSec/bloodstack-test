@@ -1,0 +1,223 @@
+namespace bloodstack_test
+
+// Snapshot testing.
+//
+// A Snapshots store maps names to expected text. check() compares fresh
+// output against the stored text and, on a mismatch, returns a line diff
+// in the failure message. New names are recorded and reported as a
+// failure unless accept_new is on, so a first run never silently blesses
+// output nobody reviewed. serialize()/parse() round-trip the store as
+// one plain-text document a project can keep under version control.
+
+pub struct Snapshots {
+    entries: Map<str, str>
+    pub recorded: Vec<str>
+    accept_new: bool
+}
+
+pub fn Snapshots.new() -> Snapshots {
+    Snapshots {
+        entries: Map.new<str, str>(),
+        recorded: Vec.new<str>(),
+        accept_new: false,
+    }
+}
+
+pub fn Snapshots.accept_new(mut s: Snapshots) {
+    s.accept_new = true
+}
+
+pub fn Snapshots.set(mut s: Snapshots, name: str, value: str) {
+    s.entries.insert(name.clone(), normalize_snapshot(value))
+}
+
+pub fn Snapshots.get(s: Snapshots, name: str) -> Option<str> {
+    s.entries.lookup(name)
+}
+
+pub fn Snapshots.len(s: Snapshots) -> u64 { s.entries.len() }
+
+pub fn Snapshots.names(s: Snapshots) -> Vec<str> {
+    let names = Vec.new<str>()
+    let keys = s.entries.keys_view()
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        names.push(keys[i].clone())
+        i = i + 1
+    }
+    names.sort()
+    names
+}
+
+pub fn Snapshots.check(mut s: Snapshots, name: str, actual: str) -> Check {
+    let normalized = normalize_snapshot(actual)
+    let expected = s.entries.lookup(name)
+    if expected is .None {
+        s.entries.insert(name.clone(), normalized)
+        s.recorded.push(name.clone())
+        if s.accept_new {
+            return check_pass()
+        }
+        return check_fail("snapshot \"${name}\" recorded for the first time; review it, then keep it")
+    }
+    let want = expected ?? ""
+    if want == normalized {
+        check_pass()
+    } else {
+        check_fail("snapshot \"${name}\" differs:\n${diff_lines(want, normalized)}")
+    }
+}
+
+// Replace a stored snapshot with fresh output (the deliberate update path).
+pub fn Snapshots.update(mut s: Snapshots, name: str, actual: str) {
+    s.entries.insert(name.clone(), normalize_snapshot(actual))
+    s.recorded.push(name.clone())
+}
+
+// Line endings become \n, trailing spaces drop, and the text ends with
+// exactly one newline, so snapshots stay stable across editors.
+pub fn normalize_snapshot(text: str) -> str {
+    let unified = text.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = unified.split("\n")
+    let kept = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        kept.push(rtrim_line(lines[i]))
+        i = i + 1
+    }
+    loop {
+        if kept.is_empty() { break }
+        if !kept[kept.len() - 1].is_empty() { break }
+        let drop = kept.pop() ?? ""
+        let _ = drop
+    }
+    if kept.is_empty() { return "".clone() }
+    "${std.text.join(kept, "\n")}\n"
+}
+
+fn rtrim_line(line: str) -> str {
+    let end = line.len()
+    loop {
+        if end == 0 { break }
+        let b = line.byte(end - 1)
+        if b != 32 && b != 9 { break }
+        end = end - 1
+    }
+    line[0..end].clone()
+}
+
+// Replace every run of digits with '#', for snapshots that embed ids,
+// timestamps or counters that change between runs.
+pub fn scrub_digits(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let in_digits = false
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 {
+            if !in_digits { buf.push_byte(35) }
+            in_digits = true
+        } else {
+            buf.push_byte(b)
+            in_digits = false
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? text.clone()
+}
+
+// A compact line diff: context lines prefixed with two spaces, removed
+// lines with "- ", added lines with "+ ". Common prefix and suffix
+// lines collapse to at most two lines of context each.
+pub fn diff_lines(expected: str, actual: str) -> str {
+    let a = expected.split("\n")
+    let b = actual.split("\n")
+    let prefix: u64 = 0
+    loop {
+        if prefix >= a.len() || prefix >= b.len() { break }
+        if a[prefix] != b[prefix] { break }
+        prefix = prefix + 1
+    }
+    let suffix: u64 = 0
+    loop {
+        if suffix >= a.len() - prefix || suffix >= b.len() - prefix { break }
+        if a[a.len() - 1 - suffix] != b[b.len() - 1 - suffix] { break }
+        suffix = suffix + 1
+    }
+    let buf = std.bytes.Bytes.new()
+    let ctx_from = if prefix > 2 { prefix - 2 } else { 0 }
+    let i = ctx_from
+    loop {
+        if i >= prefix { break }
+        buf.push_str("  ${a[i]}\n")
+        i = i + 1
+    }
+    let j = prefix
+    loop {
+        if j >= a.len() - suffix { break }
+        buf.push_str("- ${a[j]}\n")
+        j = j + 1
+    }
+    let k = prefix
+    loop {
+        if k >= b.len() - suffix { break }
+        buf.push_str("+ ${b[k]}\n")
+        k = k + 1
+    }
+    let m: u64 = 0
+    loop {
+        if m >= suffix || m >= 2 { break }
+        buf.push_str("  ${a[a.len() - suffix + m]}\n")
+        m = m + 1
+    }
+    let out = buf.to_str() ?? ""
+    if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out }
+}
+
+// Document form, names sorted:
+//
+//   === name
+//   <snapshot text>
+//   === next
+//   <snapshot text>
+pub fn Snapshots.serialize(s: Snapshots) -> str {
+    let buf = std.bytes.Bytes.new()
+    let names = s.names()
+    let i: u64 = 0
+    loop {
+        if i >= names.len() { break }
+        buf.push_str("=== ${names[i]}\n")
+        buf.push_str(s.entries.lookup(names[i]) ?? "")
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn Snapshots.parse(text: str) -> Snapshots {
+    let s = Snapshots.new()
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let current = "".clone()
+    let body = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        let line = lines[i]
+        if line.starts_with("=== ") {
+            if !current.is_empty() {
+                s.set(current, std.text.join(body, "\n"))
+            }
+            current = line[4..line.len()].trim()
+            body = Vec.new<str>()
+        } else if !current.is_empty() {
+            body.push(line.clone())
+        }
+        i = i + 1
+    }
+    if !current.is_empty() {
+        s.set(current, std.text.join(body, "\n"))
+    }
+    s
+}

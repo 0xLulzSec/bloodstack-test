@@ -1,0 +1,419 @@
+namespace bloodstack_test
+
+// bloodstack-test: a testing framework in pure Blood Lang.
+//
+// Every assertion returns a Check value instead of aborting, so checks
+// compose: collect them, combine them with both/all_of, or hand one to a
+// Suite case. A Suite runs cases immediately (closures are called where
+// they are written), records pass/fail/skip with messages, supports a
+// name filter and groups, and renders a plain-text report whose summary
+// line is stable enough to assert on in other tests.
+
+pub struct Check {
+    pub ok: bool
+    pub message: str
+}
+
+pub fn check_pass() -> Check { Check { ok: true, message: "".clone() } }
+
+pub fn check_fail(message: str) -> Check { Check { ok: false, message: message.clone() } }
+
+pub fn Check.and(a: Check, b: Check) -> Check {
+    if !a.ok { return a.clone() }
+    b.clone()
+}
+
+pub fn all_of(checks: Vec<Check>) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= checks.len() { break }
+        if !checks[i].ok { return checks[i].clone() }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn any_of(checks: Vec<Check>) -> Check {
+    let msgs = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= checks.len() { break }
+        if checks[i].ok { return check_pass() }
+        msgs.push(checks[i].message.clone())
+        i = i + 1
+    }
+    check_fail("none of ${checks.len()} checks passed: ${std.text.join(msgs, "; ")}")
+}
+
+// ---------- assertions ----------
+
+pub fn expect_true(value: bool, label: str) -> Check {
+    if value { check_pass() } else { check_fail("${label}: expected true, got false") }
+}
+
+pub fn expect_false(value: bool, label: str) -> Check {
+    if !value { check_pass() } else { check_fail("${label}: expected false, got true") }
+}
+
+pub fn expect_eq_i64(actual: i64, expected: i64, label: str) -> Check {
+    if actual == expected { check_pass() } else { check_fail("${label}: expected ${expected}, got ${actual}") }
+}
+
+pub fn expect_ne_i64(actual: i64, unexpected: i64, label: str) -> Check {
+    if actual != unexpected { check_pass() } else { check_fail("${label}: expected a value other than ${unexpected}") }
+}
+
+pub fn expect_eq_u64(actual: u64, expected: u64, label: str) -> Check {
+    if actual == expected { check_pass() } else { check_fail("${label}: expected ${expected}, got ${actual}") }
+}
+
+pub fn expect_eq_str(actual: str, expected: str, label: str) -> Check {
+    if actual == expected {
+        check_pass()
+    } else {
+        check_fail("${label}: expected \"${expected}\", got \"${actual}\"")
+    }
+}
+
+pub fn expect_ne_str(actual: str, unexpected: str, label: str) -> Check {
+    if actual != unexpected { check_pass() } else { check_fail("${label}: expected a value other than \"${unexpected}\"") }
+}
+
+pub fn expect_eq_bool(actual: bool, expected: bool, label: str) -> Check {
+    if actual == expected { check_pass() } else { check_fail("${label}: expected ${expected}, got ${actual}") }
+}
+
+pub fn expect_near(actual: f64, expected: f64, tolerance: f64, label: str) -> Check {
+    let diff = if actual > expected { actual - expected } else { expected - actual }
+    if diff <= tolerance {
+        check_pass()
+    } else {
+        check_fail("${label}: expected ${expected} +/- ${tolerance}, got ${actual}")
+    }
+}
+
+pub fn expect_gt_i64(actual: i64, bound: i64, label: str) -> Check {
+    if actual > bound { check_pass() } else { check_fail("${label}: expected ${actual} > ${bound}") }
+}
+
+pub fn expect_gte_i64(actual: i64, bound: i64, label: str) -> Check {
+    if actual >= bound { check_pass() } else { check_fail("${label}: expected ${actual} >= ${bound}") }
+}
+
+pub fn expect_lt_i64(actual: i64, bound: i64, label: str) -> Check {
+    if actual < bound { check_pass() } else { check_fail("${label}: expected ${actual} < ${bound}") }
+}
+
+pub fn expect_lte_i64(actual: i64, bound: i64, label: str) -> Check {
+    if actual <= bound { check_pass() } else { check_fail("${label}: expected ${actual} <= ${bound}") }
+}
+
+pub fn expect_in_range_i64(actual: i64, lo: i64, hi: i64, label: str) -> Check {
+    if actual >= lo && actual <= hi {
+        check_pass()
+    } else {
+        check_fail("${label}: expected ${actual} within [${lo}, ${hi}]")
+    }
+}
+
+pub fn expect_contains(haystack: str, needle: str, label: str) -> Check {
+    if haystack.contains(needle) {
+        check_pass()
+    } else {
+        check_fail("${label}: expected \"${haystack}\" to contain \"${needle}\"")
+    }
+}
+
+pub fn expect_not_contains(haystack: str, needle: str, label: str) -> Check {
+    if !haystack.contains(needle) {
+        check_pass()
+    } else {
+        check_fail("${label}: expected \"${haystack}\" to not contain \"${needle}\"")
+    }
+}
+
+pub fn expect_contains_all(haystack: str, needles: Vec<str>, label: str) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= needles.len() { break }
+        if !haystack.contains(needles[i]) {
+            return check_fail("${label}: expected \"${haystack}\" to contain \"${needles[i]}\"")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn expect_starts_with(value: str, prefix: str, label: str) -> Check {
+    if value.starts_with(prefix) {
+        check_pass()
+    } else {
+        check_fail("${label}: expected \"${value}\" to start with \"${prefix}\"")
+    }
+}
+
+pub fn expect_ends_with(value: str, suffix: str, label: str) -> Check {
+    if value.ends_with(suffix) {
+        check_pass()
+    } else {
+        check_fail("${label}: expected \"${value}\" to end with \"${suffix}\"")
+    }
+}
+
+pub fn expect_empty_str(value: str, label: str) -> Check {
+    if value.is_empty() { check_pass() } else { check_fail("${label}: expected empty string, got \"${value}\"") }
+}
+
+pub fn expect_len_str(value: str, expected: u64, label: str) -> Check {
+    expect_eq_u64(value.len(), expected, "${label} length")
+}
+
+pub fn expect_vec_eq_str(actual: Vec<str>, expected: Vec<str>, label: str) -> Check {
+    if actual.len() != expected.len() {
+        return check_fail("${label}: expected ${expected.len()} items [${std.text.join(expected, ", ")}], got ${actual.len()} items [${std.text.join(actual, ", ")}]")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= actual.len() { break }
+        if actual[i] != expected[i] {
+            return check_fail("${label}: item ${i} expected \"${expected[i]}\", got \"${actual[i]}\" (full: [${std.text.join(actual, ", ")}])")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn expect_vec_eq_i64(actual: Vec<i64>, expected: Vec<i64>, label: str) -> Check {
+    if actual.len() != expected.len() {
+        return check_fail("${label}: expected ${expected.len()} items, got ${actual.len()} items")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= actual.len() { break }
+        if actual[i] != expected[i] {
+            return check_fail("${label}: item ${i} expected ${expected[i]}, got ${actual[i]}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn expect_vec_contains_str(actual: Vec<str>, needle: str, label: str) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= actual.len() { break }
+        if actual[i] == needle { return check_pass() }
+        i = i + 1
+    }
+    check_fail("${label}: expected [${std.text.join(actual, ", ")}] to contain \"${needle}\"")
+}
+
+pub fn expect_map_has(map: Map<str, str>, key: str, label: str) -> Check {
+    if map.contains(key) { check_pass() } else { check_fail("${label}: expected key \"${key}\" to be present") }
+}
+
+pub fn expect_map_eq(map: Map<str, str>, key: str, expected: str, label: str) -> Check {
+    let v = map.lookup(key)
+    if v is .None { return check_fail("${label}: key \"${key}\" is absent, expected \"${expected}\"") }
+    expect_eq_str(v ?? "", expected, "${label}[${key}]")
+}
+
+pub fn expect_some<T>(value: Option<T>, label: str) -> Check {
+    if value.is_some() { check_pass() } else { check_fail("${label}: expected Some, got None") }
+}
+
+pub fn expect_none<T>(value: Option<T>, label: str) -> Check {
+    if value.is_none() { check_pass() } else { check_fail("${label}: expected None, got Some") }
+}
+
+pub fn expect_ok<T, E>(value: Result<T, E>, label: str) -> Check {
+    if value.is_ok() { check_pass() } else { check_fail("${label}: expected Ok, got Err") }
+}
+
+pub fn expect_err<T, E>(value: Result<T, E>, label: str) -> Check {
+    if value.is_err() { check_pass() } else { check_fail("${label}: expected Err, got Ok") }
+}
+
+// ---------- suite ----------
+
+pub struct Suite {
+    pub name: str
+    pub passed: u64
+    pub failed: u64
+    pub skipped: u64
+    pub filtered: u64
+    pub log: Vec<str>
+    prefix: str
+    filter: str
+}
+
+pub fn Suite.new(name: str) -> Suite {
+    Suite {
+        name: name.clone(),
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        filtered: 0,
+        log: Vec.new<str>(),
+        prefix: "".clone(),
+        filter: "".clone(),
+    }
+}
+
+// Only cases whose full name contains `needle` run; the rest count as
+// filtered. An empty needle runs everything.
+pub fn Suite.only(mut s: Suite, needle: str) {
+    s.filter = needle.clone()
+}
+
+pub fn Suite.group(mut s: Suite, name: str) {
+    if s.prefix.is_empty() {
+        s.prefix = name.clone()
+    } else {
+        s.prefix = "${s.prefix} > ${name}"
+    }
+}
+
+pub fn Suite.end_group(mut s: Suite) {
+    let cut = last_index_of(s.prefix, " > ")
+    if cut is .Some(i) {
+        s.prefix = s.prefix[0..i].clone()
+    } else {
+        s.prefix = "".clone()
+    }
+}
+
+fn last_index_of(haystack: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    loop {
+        let r = try haystack.find_from(needle, from)
+        let idx = r.ok()
+        if idx is .None { break }
+        found = idx
+        from = (idx ?? 0) + 1
+    }
+    found
+}
+
+fn Suite.full_name(s: Suite, name: str) -> str {
+    if s.prefix.is_empty() { name.clone() } else { "${s.prefix} > ${name}" }
+}
+
+pub fn Suite.case(mut s: Suite, name: str, body: () -> Check) {
+    let full = s.full_name(name)
+    if !s.filter.is_empty() && !full.contains(s.filter) {
+        s.filtered = s.filtered + 1
+        return
+    }
+    let result = body()
+    if result.ok {
+        s.passed = s.passed + 1
+        s.log.push("ok ${full}")
+    } else {
+        s.failed = s.failed + 1
+        s.log.push("FAIL ${full}: ${result.message}")
+    }
+}
+
+pub fn Suite.skip(mut s: Suite, name: str, reason: str) {
+    let full = s.full_name(name)
+    s.skipped = s.skipped + 1
+    s.log.push("skip ${full}: ${reason}")
+}
+
+pub fn Suite.ok(s: Suite) -> bool { s.failed == 0 }
+
+pub fn Suite.total(s: Suite) -> u64 { s.passed + s.failed + s.skipped }
+
+pub fn Suite.exit_code(s: Suite) -> u64 { if s.failed == 0 { 0 } else { 1 } }
+
+pub fn Suite.report(s: Suite) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("# ${s.name}\n")
+    let i: u64 = 0
+    loop {
+        if i >= s.log.len() { break }
+        buf.push_str("${s.log[i]}\n")
+        i = i + 1
+    }
+    buf.push_str("${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped, ${s.filtered} filtered\n")
+    buf.to_str() ?? ""
+}
+
+// ---------- fixtures ----------
+
+// A reusable value with a factory: reset() rebuilds it from scratch, so
+// each case starts from the same state. The factory is a plain function
+// (no captures), which keeps fixtures cheap to share across suites.
+pub struct Fixture<T> {
+    pub value: T
+    pub resets: u64
+    factory: fn() -> T
+}
+
+pub fn Fixture.new<T>(factory: fn() -> T) -> Fixture<T> {
+    Fixture<T> { value: factory(), resets: 0, factory: factory }
+}
+
+pub fn Fixture.reset<T>(mut f: Fixture<T>) {
+    let make = f.factory
+    f.value = make()
+    f.resets = f.resets + 1
+}
+
+// Named string fixtures: seed data, canned payloads, expected documents.
+pub struct Fixtures {
+    values: Map<str, str>
+    order: Vec<str>
+}
+
+pub fn Fixtures.new() -> Fixtures {
+    Fixtures { values: Map.new<str, str>(), order: Vec.new<str>() }
+}
+
+pub fn Fixtures.set(mut f: Fixtures, name: str, value: str) {
+    if !f.values.contains(name) { f.order.push(name.clone()) }
+    f.values.insert(name.clone(), value.clone())
+}
+
+pub fn Fixtures.get(f: Fixtures, name: str) -> Option<str> {
+    f.values.lookup(name)
+}
+
+pub fn Fixtures.expect(f: Fixtures, name: str) -> Check {
+    if f.values.contains(name) {
+        check_pass()
+    } else {
+        check_fail("fixture \"${name}\" is absent (have: ${std.text.join(f.order, ", ")})")
+    }
+}
+
+pub fn Fixtures.names(f: Fixtures) -> Vec<str> { f.order.clone() }
+
+pub fn Fixtures.len(f: Fixtures) -> u64 { f.order.len() }
+
+// Deterministic unique values for tests that need fresh ids, names or
+// addresses without randomness: user-1, user-2, ... per prefix.
+pub struct Factory {
+    counters: Map<str, u64>
+}
+
+pub fn Factory.new() -> Factory {
+    Factory { counters: Map.new<str, u64>() }
+}
+
+pub fn Factory.next_id(mut f: Factory, prefix: str) -> str {
+    let n = (f.counters.lookup(prefix) ?? 0) + 1
+    f.counters.insert(prefix.clone(), n)
+    "${prefix}-${n}"
+}
+
+pub fn Factory.next_email(mut f: Factory, domain: str) -> str {
+    let id = f.next_id("user")
+    "${id}@${domain}"
+}
+
+pub fn Factory.count(f: Factory, prefix: str) -> u64 {
+    f.counters.lookup(prefix) ?? 0
+}

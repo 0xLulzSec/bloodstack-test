@@ -1,0 +1,182 @@
+namespace bloodstack_test
+
+// Property-based checks with a seeded generator.
+//
+// Rng is a small deterministic generator (a 31-bit linear congruential
+// generator): the same seed always produces the same sequence, on every
+// machine, so a failing property replays exactly from the seed printed
+// in its failure message. for_all_* helpers run a property over many
+// generated cases and shrink an integer counterexample toward the range
+// floor before reporting it.
+
+pub struct Rng {
+    state: u64
+}
+
+const RNG_MODULUS: u64 = 2147483648
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = seed % RNG_MODULUS
+    Rng { state: if s == 0 { 1 } else { s } }
+}
+
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = (r.state * 1103515245 + 12345) % RNG_MODULUS
+    r.state
+}
+
+// Uniform integer in [lo, hi], both ends included. A reversed range
+// returns lo.
+pub fn Rng.i64_in(mut r: Rng, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    let span = (hi - lo + 1).to_u64()
+    lo + (r.next_u64() % span).to_i64()
+}
+
+pub fn Rng.u64_below(mut r: Rng, bound: u64) -> u64 {
+    if bound == 0 { return 0 }
+    r.next_u64() % bound
+}
+
+pub fn Rng.bool(mut r: Rng) -> bool {
+    r.next_u64() % 2 == 0
+}
+
+// Float in [0.0, 1.0).
+pub fn Rng.f64_unit(mut r: Rng) -> f64 {
+    r.next_u64().to_f64() / 2147483648.0
+}
+
+pub fn Rng.pick_index(mut r: Rng, count: u64) -> u64 {
+    r.u64_below(count)
+}
+
+pub fn Rng.pick_str(mut r: Rng, options: Vec<str>) -> str {
+    if options.is_empty() { return "".clone() }
+    options[r.pick_index(options.len())].clone()
+}
+
+// A string of length 0..=max_len drawn from `alphabet` characters.
+pub fn Rng.string(mut r: Rng, alphabet: str, max_len: u64) -> str {
+    if alphabet.is_empty() { return "".clone() }
+    let len = r.u64_below(max_len + 1)
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        buf.push_byte(alphabet.byte(r.u64_below(alphabet.len())))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn Rng.vec_i64(mut r: Rng, count: u64, lo: i64, hi: i64) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        out.push(r.i64_in(lo, hi))
+        i = i + 1
+    }
+    out
+}
+
+// Shuffle a copy of the input (Fisher-Yates driven by this generator).
+pub fn Rng.shuffled_str(mut r: Rng, items: Vec<str>) -> Vec<str> {
+    let out = items.clone()
+    let i = out.len()
+    loop {
+        if i <= 1 { break }
+        let j = r.u64_below(i)
+        let tmp = out[i - 1].clone()
+        out[i - 1] = out[j].clone()
+        out[j] = tmp
+        i = i - 1
+    }
+    out
+}
+
+// ---------- property runners ----------
+
+// Run `property` over `cases` integers in [lo, hi] generated from
+// `seed`. On failure the counterexample shrinks toward lo (halving the
+// distance while the property still fails) and the message carries the
+// seed, the case index and the shrunk value for exact replay.
+pub fn for_all_i64(seed: u64, cases: u64, lo: i64, hi: i64, property: (i64) -> Check) -> Check {
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let value = rng.i64_in(lo, hi)
+        let result = property(value)
+        if !result.ok {
+            let shrunk = shrink_i64(lo, value, property)
+            return check_fail("property failed (seed ${seed}, case ${i}): counterexample ${shrunk} (generated ${value}): ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+fn shrink_i64(lo: i64, value: i64, property: (i64) -> Check) -> i64 {
+    if !property(lo).ok { return lo }
+    let passing = lo
+    let failing = value
+    loop {
+        if failing - passing <= 1 { break }
+        let mid = passing + (failing - passing) / 2
+        if property(mid).ok {
+            passing = mid
+        } else {
+            failing = mid
+        }
+    }
+    failing
+}
+
+pub fn for_all_pair_i64(seed: u64, cases: u64, lo: i64, hi: i64, property: (i64, i64) -> Check) -> Check {
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let a = rng.i64_in(lo, hi)
+        let b = rng.i64_in(lo, hi)
+        let result = property(a, b)
+        if !result.ok {
+            return check_fail("property failed (seed ${seed}, case ${i}): counterexample (${a}, ${b}): ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn for_all_str(seed: u64, cases: u64, alphabet: str, max_len: u64, property: (str) -> Check) -> Check {
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let value = rng.string(alphabet, max_len)
+        let result = property(value)
+        if !result.ok {
+            return check_fail("property failed (seed ${seed}, case ${i}): counterexample \"${value}\": ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn for_all_vec_i64(seed: u64, cases: u64, max_count: u64, lo: i64, hi: i64, property: (Vec<i64>) -> Check) -> Check {
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let count = rng.u64_below(max_count + 1)
+        let value = rng.vec_i64(count, lo, hi)
+        let result = property(value)
+        if !result.ok {
+            return check_fail("property failed (seed ${seed}, case ${i}): counterexample of ${count} item(s): ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}

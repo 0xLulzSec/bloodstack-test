@@ -1,0 +1,383 @@
+namespace bloodstack_test
+
+// HTTP test client helpers as a pure model: no sockets, no server.
+//
+// A Request/Response pair carries method, path, query, headers and body.
+// A Client dispatches either to a plain handler function or to a small
+// route table with `:param` path segments, records every request it
+// sent, and pairs with expect_* helpers for status, headers, body and
+// flat JSON fields. Application code under test takes a Request and
+// returns a Response, so the same handler can later sit behind a real
+// server adapter unchanged.
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub query: Map<str, str>
+    pub headers: Map<str, str>
+    pub body: str
+}
+
+pub fn Request.new(method: str, path: str) -> Request {
+    Request {
+        method: method.clone(),
+        path: path.clone(),
+        query: Map.new<str, str>(),
+        headers: Map.new<str, str>(),
+        body: "".clone(),
+    }
+}
+
+pub fn get_request(path: str) -> Request { Request.new("GET", path) }
+pub fn post_request(path: str, body: str) -> Request {
+    let r = Request.new("POST", path)
+    r.body = body.clone()
+    r
+}
+pub fn put_request(path: str, body: str) -> Request {
+    let r = Request.new("PUT", path)
+    r.body = body.clone()
+    r
+}
+pub fn patch_request(path: str, body: str) -> Request {
+    let r = Request.new("PATCH", path)
+    r.body = body.clone()
+    r
+}
+pub fn delete_request(path: str) -> Request { Request.new("DELETE", path) }
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    r.headers.insert(name.clone(), value.clone())
+    r
+}
+
+pub fn Request.with_query(move r: Request, name: str, value: str) -> Request {
+    r.query.insert(name.clone(), value.clone())
+    r
+}
+
+pub fn Request.with_body(move r: Request, body: str) -> Request {
+    r.body = body.clone()
+    r
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    lookup_header(r.headers, name)
+}
+
+pub fn Request.query_param(r: Request, name: str) -> Option<str> {
+    r.query.lookup(name)
+}
+
+pub fn Request.url(r: Request) -> str {
+    if r.query.is_empty() { return r.path.clone() }
+    let parts = Vec.new<str>()
+    let keys = sorted_keys(r.query)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        parts.push("${keys[i]}=${r.query.lookup(keys[i]) ?? ""}")
+        i = i + 1
+    }
+    "${r.path}?${std.text.join(parts, "&")}"
+}
+
+fn sorted_keys(map: Map<str, str>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let view = map.keys_view()
+    let i: u64 = 0
+    loop {
+        if i >= view.len() { break }
+        keys.push(view[i].clone())
+        i = i + 1
+    }
+    keys.sort()
+    keys
+}
+
+fn lookup_header(headers: Map<str, str>, name: str) -> Option<str> {
+    let keys = sorted_keys(headers)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        if std.text.eq_ignore_ascii_case(keys[i], name) {
+            return headers.lookup(keys[i])
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub struct Response {
+    pub status: u64
+    pub headers: Map<str, str>
+    pub body: str
+}
+
+pub fn Response.new(status: u64, body: str) -> Response {
+    Response { status: status, headers: Map.new<str, str>(), body: body.clone() }
+}
+
+pub fn Response.text(status: u64, body: str) -> Response {
+    let r = Response.new(status, body)
+    r.headers.insert("content-type", "text/plain; charset=utf-8")
+    r
+}
+
+pub fn Response.json(status: u64, body: str) -> Response {
+    let r = Response.new(status, body)
+    r.headers.insert("content-type", "application/json")
+    r
+}
+
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    r.headers.insert(name.clone(), value.clone())
+    r
+}
+
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    lookup_header(r.headers, name)
+}
+
+pub fn Response.is_success(r: Response) -> bool {
+    r.status >= 200 && r.status < 300
+}
+
+pub fn Response.is_redirect(r: Response) -> bool {
+    r.status >= 300 && r.status < 400
+}
+
+// ---------- client ----------
+
+pub struct Route {
+    pub method: str
+    pub pattern: str
+    pub status: u64
+    pub body: str
+}
+
+pub struct Client {
+    pub history: Vec<Request>
+    handler: fn(move Request) -> Response
+    routes: Vec<Route>
+    use_routes: bool
+}
+
+fn not_found_handler(move req: Request) -> Response {
+    Response.text(404, "not found: ${req.method} ${req.path}")
+}
+
+pub fn Client.with_handler(handler: fn(move Request) -> Response) -> Client {
+    Client {
+        history: Vec.new<Request>(),
+        handler: handler,
+        routes: Vec.new<Route>(),
+        use_routes: false,
+    }
+}
+
+// A client backed by a route table. Patterns are slash-separated;
+// a `:name` segment captures one path segment and `{name}` in the body
+// template is replaced with the captured value. Unmatched requests get
+// a 404 text response naming the method and path.
+pub fn Client.with_routes() -> Client {
+    Client {
+        history: Vec.new<Request>(),
+        handler: not_found_handler,
+        routes: Vec.new<Route>(),
+        use_routes: true,
+    }
+}
+
+pub fn Client.route(mut c: Client, method: str, pattern: str, status: u64, body: str) {
+    c.routes.push(Route {
+        method: method.clone(),
+        pattern: pattern.clone(),
+        status: status,
+        body: body.clone(),
+    })
+}
+
+pub fn Client.send(mut c: Client, req: Request) -> Response {
+    c.history.push(req.clone())
+    if c.use_routes {
+        return c.dispatch(req)
+    }
+    let handler = c.handler
+    let owned = req.clone()
+    handler(move owned)
+}
+
+fn Client.dispatch(c: Client, req: Request) -> Response {
+    let i: u64 = 0
+    loop {
+        if i >= c.routes.len() { break }
+        let route = c.routes[i]
+        if route.method == req.method {
+            let params = match_pattern(route.pattern, req.path)
+            if params is .Some(map) {
+                return Response.text(route.status, fill_template(route.body, map))
+            }
+        }
+        i = i + 1
+    }
+    not_found_handler(req.clone())
+}
+
+fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
+    let want = pattern.split("/")
+    let got = path.split("/")
+    if want.len() != got.len() { return .None }
+    let params = Map.new<str, str>()
+    let i: u64 = 0
+    loop {
+        if i >= want.len() { break }
+        if want[i].starts_with(":") {
+            params.insert(want[i][1..want[i].len()].clone(), got[i].clone())
+        } else if want[i] != got[i] {
+            return .None
+        }
+        i = i + 1
+    }
+    .Some(params)
+}
+
+fn fill_template(body: str, params: Map<str, str>) -> str {
+    let out = body.clone()
+    let keys = sorted_keys(params)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        out = out.replace("{${keys[i]}}", params.lookup(keys[i]) ?? "")
+        i = i + 1
+    }
+    out
+}
+
+pub fn Client.get(mut c: Client, path: str) -> Response {
+    c.send(get_request(path))
+}
+
+pub fn Client.post(mut c: Client, path: str, body: str) -> Response {
+    c.send(post_request(path, body))
+}
+
+pub fn Client.put(mut c: Client, path: str, body: str) -> Response {
+    c.send(put_request(path, body))
+}
+
+pub fn Client.delete(mut c: Client, path: str) -> Response {
+    c.send(delete_request(path))
+}
+
+pub fn Client.request_count(c: Client) -> u64 { c.history.len() }
+
+pub fn Client.last_request(c: Client) -> Option<Request> {
+    if c.history.is_empty() { return .None }
+    .Some(c.history[c.history.len() - 1].clone())
+}
+
+pub fn Client.verify_requested(c: Client, method: str, path: str) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= c.history.len() { break }
+        if c.history[i].method == method && c.history[i].path == path {
+            return check_pass()
+        }
+        i = i + 1
+    }
+    check_fail("client: expected a ${method} ${path} request among ${c.history.len()} sent")
+}
+
+// ---------- response assertions ----------
+
+pub fn expect_status(resp: Response, expected: u64, label: str) -> Check {
+    if resp.status == expected {
+        check_pass()
+    } else {
+        check_fail("${label}: expected status ${expected}, got ${resp.status} with body \"${resp.body}\"")
+    }
+}
+
+pub fn expect_success(resp: Response, label: str) -> Check {
+    if resp.is_success() {
+        check_pass()
+    } else {
+        check_fail("${label}: expected a 2xx status, got ${resp.status} with body \"${resp.body}\"")
+    }
+}
+
+pub fn expect_header(resp: Response, name: str, expected: str, label: str) -> Check {
+    let value = resp.header(name)
+    if value is .None {
+        return check_fail("${label}: header \"${name}\" is absent, expected \"${expected}\"")
+    }
+    expect_eq_str(value ?? "", expected, "${label} header ${name}")
+}
+
+pub fn expect_header_contains(resp: Response, name: str, needle: str, label: str) -> Check {
+    let value = resp.header(name)
+    if value is .None {
+        return check_fail("${label}: header \"${name}\" is absent, expected it to contain \"${needle}\"")
+    }
+    expect_contains(value ?? "", needle, "${label} header ${name}")
+}
+
+pub fn expect_body_eq(resp: Response, expected: str, label: str) -> Check {
+    expect_eq_str(resp.body, expected, "${label} body")
+}
+
+pub fn expect_body_contains(resp: Response, needle: str, label: str) -> Check {
+    expect_contains(resp.body, needle, "${label} body")
+}
+
+// Flat JSON field check for string, number and boolean values:
+// expect_json_field(body, "name", "ana") matches {"name":"ana", ...}
+// and expect_json_field(body, "count", "3") matches {"count":3}.
+pub fn expect_json_field(body: str, field: str, expected: str, label: str) -> Check {
+    let value = json_field(body, field)
+    if value is .None {
+        return check_fail("${label}: JSON field \"${field}\" is absent in ${body}")
+    }
+    expect_eq_str(value ?? "", expected, "${label} JSON field ${field}")
+}
+
+pub fn json_field(body: str, field: str) -> Option<str> {
+    let needle = "\"${field}\""
+    let at = try body.find(needle)
+    let start = at.ok()
+    if start is .None { return .None }
+    let i = (start ?? 0) + needle.len()
+    loop {
+        if i >= body.len() { return .None }
+        let b = body.byte(i)
+        if b == 58 { i = i + 1; break }
+        if b != 32 && b != 9 { return .None }
+        i = i + 1
+    }
+    loop {
+        if i >= body.len() { return .None }
+        let b = body.byte(i)
+        if b != 32 && b != 9 { break }
+        i = i + 1
+    }
+    if i >= body.len() { return .None }
+    if body.byte(i) == 34 {
+        let j = i + 1
+        loop {
+            if j >= body.len() { return .None }
+            if body.byte(j) == 34 { break }
+            if body.byte(j) == 92 { j = j + 1 }
+            j = j + 1
+        }
+        return .Some(body[i + 1..j].clone())
+    }
+    let j = i
+    loop {
+        if j >= body.len() { break }
+        let b = body.byte(j)
+        if b == 44 || b == 125 || b == 93 || b == 32 || b == 10 { break }
+        j = j + 1
+    }
+    .Some(body[i..j].clone())
+}

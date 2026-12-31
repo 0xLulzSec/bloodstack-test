@@ -1,0 +1,310 @@
+namespace bloodstack_test
+
+// Spies and mocks.
+//
+// A Spy wraps a plain function and records every argument and reply, so
+// a test can verify call counts, arguments and ordering after the fact.
+// A Mock answers from stubs: exact, prefix, contains or any-match rules
+// with single or sequenced replies, a fallback reply, and strict mode
+// that records calls no stub matched. Both verify through Check values,
+// so verification failures read like assertion failures.
+
+pub struct Call {
+    pub arg: str
+    pub reply: str
+}
+
+// ---------- spy ----------
+
+pub struct Spy {
+    pub name: str
+    pub calls: Vec<Call>
+    handler: fn(str) -> str
+}
+
+pub fn Spy.new(name: str, handler: fn(str) -> str) -> Spy {
+    Spy { name: name.clone(), calls: Vec.new<Call>(), handler: handler }
+}
+
+// A spy that echoes its argument back unchanged.
+pub fn Spy.echo(name: str) -> Spy {
+    Spy.new(name, { x => x.clone() })
+}
+
+pub fn Spy.call(mut s: Spy, arg: str) -> str {
+    let handler = s.handler
+    let reply = handler(arg)
+    s.calls.push(Call { arg: arg.clone(), reply: reply.clone() })
+    reply
+}
+
+pub fn Spy.call_count(s: Spy) -> u64 { s.calls.len() }
+
+pub fn Spy.args(s: Spy) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= s.calls.len() { break }
+        out.push(s.calls[i].arg.clone())
+        i = i + 1
+    }
+    out
+}
+
+pub fn Spy.arg_at(s: Spy, index: u64) -> Option<str> {
+    if index >= s.calls.len() { return .None }
+    .Some(s.calls[index].arg.clone())
+}
+
+pub fn Spy.called_with(s: Spy, arg: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.calls.len() { break }
+        if s.calls[i].arg == arg { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn Spy.times_called_with(s: Spy, arg: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.calls.len() { break }
+        if s.calls[i].arg == arg { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+pub fn Spy.verify_times(s: Spy, expected: u64) -> Check {
+    expect_eq_u64(s.calls.len(), expected, "spy ${s.name} call count")
+}
+
+pub fn Spy.verify_called_with(s: Spy, arg: str) -> Check {
+    if s.called_with(arg) {
+        check_pass()
+    } else {
+        check_fail("spy ${s.name}: expected a call with \"${arg}\", calls were [${std.text.join(s.args(), ", ")}]")
+    }
+}
+
+pub fn Spy.verify_never_called_with(s: Spy, arg: str) -> Check {
+    if !s.called_with(arg) {
+        check_pass()
+    } else {
+        check_fail("spy ${s.name}: expected no call with \"${arg}\", calls were [${std.text.join(s.args(), ", ")}]")
+    }
+}
+
+pub fn Spy.verify_never_called(s: Spy) -> Check {
+    if s.calls.is_empty() {
+        check_pass()
+    } else {
+        check_fail("spy ${s.name}: expected no calls, got ${s.calls.len()} [${std.text.join(s.args(), ", ")}]")
+    }
+}
+
+// The recorded arguments equal `expected` exactly, in order.
+pub fn Spy.verify_order(s: Spy, expected: Vec<str>) -> Check {
+    expect_vec_eq_str(s.args(), expected, "spy ${s.name} call order")
+}
+
+// `expected` appears as a subsequence of the recorded arguments.
+pub fn Spy.verify_subsequence(s: Spy, expected: Vec<str>) -> Check {
+    let at: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.calls.len() || at >= expected.len() { break }
+        if s.calls[i].arg == expected[at] { at = at + 1 }
+        i = i + 1
+    }
+    if at >= expected.len() {
+        check_pass()
+    } else {
+        check_fail("spy ${s.name}: expected subsequence [${std.text.join(expected, ", ")}] within [${std.text.join(s.args(), ", ")}]")
+    }
+}
+
+pub fn Spy.reset(mut s: Spy) {
+    s.calls = Vec.new<Call>()
+}
+
+// ---------- mock ----------
+
+const MATCH_EXACT: u64 = 0
+const MATCH_PREFIX: u64 = 1
+const MATCH_CONTAINS: u64 = 2
+const MATCH_ANY: u64 = 3
+
+pub struct Stub {
+    pub pattern: str
+    pub used: u64
+    kind: u64
+    replies: Vec<str>
+    next: u64
+}
+
+pub struct Mock {
+    pub name: str
+    pub calls: Vec<Call>
+    pub unexpected: Vec<str>
+    stubs: Vec<Stub>
+    fallback: str
+    strict: bool
+    expectations: Vec<(str, u64)>
+}
+
+pub fn Mock.new(name: str) -> Mock {
+    Mock {
+        name: name.clone(),
+        calls: Vec.new<Call>(),
+        unexpected: Vec.new<str>(),
+        stubs: Vec.new<Stub>(),
+        fallback: "".clone(),
+        strict: false,
+        expectations: Vec.new<(str, u64)>(),
+    }
+}
+
+pub fn Mock.strict(mut m: Mock) {
+    m.strict = true
+}
+
+pub fn Mock.fallback(mut m: Mock, reply: str) {
+    m.fallback = reply.clone()
+}
+
+fn Mock.add_stub(mut m: Mock, kind: u64, pattern: str, replies: Vec<str>) {
+    m.stubs.push(Stub {
+        pattern: pattern.clone(),
+        used: 0,
+        kind: kind,
+        replies: replies.clone(),
+        next: 0,
+    })
+}
+
+pub fn Mock.when_exact(mut m: Mock, pattern: str, reply: str) {
+    let replies = Vec.new<str>()
+    replies.push(reply.clone())
+    m.add_stub(MATCH_EXACT, pattern, replies)
+}
+
+pub fn Mock.when_prefix(mut m: Mock, pattern: str, reply: str) {
+    let replies = Vec.new<str>()
+    replies.push(reply.clone())
+    m.add_stub(MATCH_PREFIX, pattern, replies)
+}
+
+pub fn Mock.when_contains(mut m: Mock, pattern: str, reply: str) {
+    let replies = Vec.new<str>()
+    replies.push(reply.clone())
+    m.add_stub(MATCH_CONTAINS, pattern, replies)
+}
+
+pub fn Mock.when_any(mut m: Mock, reply: str) {
+    let replies = Vec.new<str>()
+    replies.push(reply.clone())
+    m.add_stub(MATCH_ANY, "", replies)
+}
+
+// Sequenced replies for one exact argument: first call gets replies[0],
+// second replies[1], and so on; the last reply repeats once exhausted.
+pub fn Mock.when_exact_sequence(mut m: Mock, pattern: str, replies: Vec<str>) {
+    m.add_stub(MATCH_EXACT, pattern, replies)
+}
+
+pub fn Mock.when_any_sequence(mut m: Mock, replies: Vec<str>) {
+    m.add_stub(MATCH_ANY, "", replies)
+}
+
+fn stub_matches(stub: Stub, arg: str) -> bool {
+    if stub.kind == MATCH_EXACT { return arg == stub.pattern }
+    if stub.kind == MATCH_PREFIX { return arg.starts_with(stub.pattern) }
+    if stub.kind == MATCH_CONTAINS { return arg.contains(stub.pattern) }
+    true
+}
+
+pub fn Mock.call(mut m: Mock, arg: str) -> str {
+    let reply = m.dispatch(arg)
+    m.calls.push(Call { arg: arg.clone(), reply: reply.clone() })
+    reply
+}
+
+fn Mock.dispatch(mut m: Mock, arg: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= m.stubs.len() { break }
+        if stub_matches(m.stubs[i], arg) {
+            let stub = m.stubs[i].clone()
+            let idx = if stub.next < stub.replies.len() { stub.next } else { stub.replies.len() - 1 }
+            let reply = if stub.replies.is_empty() { m.fallback.clone() } else { stub.replies[idx].clone() }
+            m.stubs[i].used = stub.used + 1
+            m.stubs[i].next = stub.next + 1
+            return reply
+        }
+        i = i + 1
+    }
+    if m.strict { m.unexpected.push(arg.clone()) }
+    m.fallback.clone()
+}
+
+pub fn Mock.call_count(m: Mock) -> u64 { m.calls.len() }
+
+pub fn Mock.times_called_with(m: Mock, arg: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= m.calls.len() { break }
+        if m.calls[i].arg == arg { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+// Declare an expectation checked by verify(): this exact argument must
+// be called `times` times.
+pub fn Mock.expect_times(mut m: Mock, arg: str, times: u64) {
+    m.expectations.push((arg.clone(), times))
+}
+
+// All declared expectations hold, every stub was used at least once, and
+// (in strict mode) no call went unmatched.
+pub fn Mock.verify(m: Mock) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= m.expectations.len() { break }
+        let arg = m.expectations[i].0
+        let want = m.expectations[i].1
+        let got = m.times_called_with(arg)
+        if got != want {
+            return check_fail("mock ${m.name}: expected ${want} call(s) with \"${arg}\", got ${got}")
+        }
+        i = i + 1
+    }
+    let j: u64 = 0
+    loop {
+        if j >= m.stubs.len() { break }
+        if m.stubs[j].used == 0 {
+            return check_fail("mock ${m.name}: stub for \"${m.stubs[j].pattern}\" was never used")
+        }
+        j = j + 1
+    }
+    if !m.unexpected.is_empty() {
+        return check_fail("mock ${m.name}: unmatched calls [${std.text.join(m.unexpected, ", ")}]")
+    }
+    check_pass()
+}
+
+pub fn Mock.reset(mut m: Mock) {
+    m.calls = Vec.new<Call>()
+    m.unexpected = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= m.stubs.len() { break }
+        m.stubs[i].used = 0
+        m.stubs[i].next = 0
+        i = i + 1
+    }
+}

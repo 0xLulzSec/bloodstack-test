@@ -1,0 +1,73 @@
+namespace bloodstack_test
+
+// Example: exercise every part of the framework in one run and print
+// the suite report plus a coverage summary.
+
+fn greet(name: str) -> str { "hello, ${name}" }
+
+fn app(move req: Request) -> Response {
+    if req.path == "/health" {
+        return Response.json(200, "{\"status\":\"ok\"}")
+    }
+    if req.method == "POST" && req.path == "/echo" {
+        return Response.text(201, req.body)
+    }
+    Response.text(404, "not found: ${req.path}")
+}
+
+fn fresh_cart() -> Vec<str> {
+    let items = Vec.new<str>()
+    items.push("apple")
+    items
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let suite = Suite.new("example")
+
+    suite.group("assertions")
+    suite.case("arithmetic", || expect_eq_i64(2 + 2, 4, "2 + 2"))
+    suite.case("strings", || expect_contains(greet("ana"), "ana", "greeting"))
+    suite.end_group()
+
+    suite.group("mocks and fixtures")
+    let spy = Spy.new("greet", greet)
+    let _ = spy.call("ana")
+    let _ = spy.call("budi")
+    suite.case("spy order", || spy.verify_order(vec_str2("ana", "budi")))
+    let cart = Fixture.new(fresh_cart)
+    cart.value.push("pear")
+    cart.reset()
+    suite.case("fixture resets", || expect_eq_u64(cart.value.len(), 1, "cart size"))
+    suite.end_group()
+
+    suite.group("snapshot and property")
+    let snaps = Snapshots.new()
+    snaps.set("greeting", "hello, ana\n")
+    suite.case("snapshot", || snaps.check("greeting", greet("ana")))
+    suite.case("addition commutes", || for_all_pair_i64(42, 200, -1000, 1000, |a, b| expect_eq_i64(a + b, b + a, "a + b")))
+    suite.end_group()
+
+    suite.group("http")
+    let client = Client.with_handler(app)
+    let health = client.get("/health")
+    suite.case("health", || expect_status(health, 200, "GET /health").and(expect_json_field(health.body, "status", "ok", "health")))
+    let echo = client.post("/echo", "ping")
+    suite.case("echo", || expect_status(echo, 201, "POST /echo").and(expect_body_eq(echo, "ping", "echo")))
+    suite.end_group()
+
+    std.sys.Stdio.write_out(suite.report())?
+
+    let coverage = Coverage.new()
+    coverage.declare("app.blood", 10)
+    coverage.hit_range("app.blood", 1, 9)
+    coverage.branch("app.blood", true)
+    coverage.branch("app.blood", false)
+    std.sys.Stdio.write_out(coverage.report())?
+}
+
+fn vec_str2(a: str, b: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}

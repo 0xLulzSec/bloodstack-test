@@ -1,0 +1,542 @@
+namespace bloodstack_test
+
+// Tests of the framework itself: every public surface is exercised the
+// way a user would use it, including failure messages, because a testing
+// framework whose failures read badly fails its own purpose.
+
+fn shout(text: str) -> str { "${text}!" }
+
+fn two_items() -> Vec<str> {
+    let items = Vec.new<str>()
+    items.push("a")
+    items.push("b")
+    items
+}
+
+fn str_vec(items: Vec<str>) -> Vec<str> { items.clone() }
+
+fn vec_of(a: str, b: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+fn vec_of3(a: str, b: str, c: str) -> Vec<str> {
+    let out = vec_of(a, b)
+    out.push(c.clone())
+    out
+}
+
+fn sample_app(move req: Request) -> Response {
+    if req.path == "/users" && req.method == "GET" {
+        return Response.json(200, "{\"count\":2,\"first\":\"ana\"}")
+    }
+    if req.path == "/users" && req.method == "POST" {
+        return Response.json(201, "{\"created\":true}").with_header("location", "/users/3")
+    }
+    Response.text(404, "no route")
+}
+
+// ---------- assertions ----------
+
+test "passing assertions" {
+    assert expect_true(true, "t").ok
+    assert expect_false(false, "f").ok
+    assert expect_eq_i64(3, 3, "n").ok
+    assert expect_ne_i64(3, 4, "n").ok
+    assert expect_eq_u64(3, 3, "n").ok
+    assert expect_eq_str("a", "a", "s").ok
+    assert expect_ne_str("a", "b", "s").ok
+    assert expect_eq_bool(true, true, "b").ok
+    let pi: f64 = 3.14159
+    let tol: f64 = 0.01
+    assert expect_near(pi, 3.14, tol, "pi").ok
+    assert expect_gt_i64(5, 4, "g").ok
+    assert expect_gte_i64(5, 5, "g").ok
+    assert expect_lt_i64(4, 5, "l").ok
+    assert expect_lte_i64(5, 5, "l").ok
+    assert expect_in_range_i64(5, 1, 10, "r").ok
+    assert expect_contains("hello", "ell", "c").ok
+    assert expect_not_contains("hello", "z", "c").ok
+    assert expect_starts_with("hello", "he", "s").ok
+    assert expect_ends_with("hello", "lo", "e").ok
+    assert expect_empty_str("", "e").ok
+    assert expect_len_str("abc", 3, "len").ok
+}
+
+test "failing assertions carry expected and actual" {
+    let c = expect_eq_i64(2, 3, "count")
+    assert !c.ok
+    assert c.message == "count: expected 3, got 2"
+    let s = expect_eq_str("ana", "budi", "name")
+    assert s.message.contains("expected \"budi\"")
+    assert s.message.contains("got \"ana\"")
+    let near = expect_near(1.0, 2.0, 0.1, "value")
+    assert !near.ok
+    assert near.message.contains("value")
+}
+
+test "collection assertions" {
+    assert expect_vec_eq_str(vec_of("a", "b"), vec_of("a", "b"), "items").ok
+    let bad = expect_vec_eq_str(vec_of("a", "x"), vec_of("a", "b"), "items")
+    assert !bad.ok
+    assert bad.message.contains("item 1")
+    let short = expect_vec_eq_str(vec_of("a", "b"), vec_of3("a", "b", "c"), "items")
+    assert short.message.contains("expected 3 items")
+    let nums = Vec.new<i64>()
+    nums.push(1)
+    nums.push(2)
+    let want = Vec.new<i64>()
+    want.push(1)
+    want.push(9)
+    assert expect_vec_eq_i64(nums, nums.clone(), "nums").ok
+    assert !expect_vec_eq_i64(nums, want, "nums").ok
+    assert expect_vec_contains_str(vec_of("a", "b"), "b", "items").ok
+    assert !expect_vec_contains_str(vec_of("a", "b"), "z", "items").ok
+    assert expect_contains_all("hello world", vec_of("hello", "world"), "greeting").ok
+    assert !expect_contains_all("hello", vec_of("hello", "world"), "greeting").ok
+}
+
+test "map option result assertions" {
+    let map = Map.new<str, str>()
+    map.insert("name", "ana")
+    assert expect_map_has(map, "name", "user").ok
+    assert !expect_map_has(map, "age", "user").ok
+    assert expect_map_eq(map, "name", "ana", "user").ok
+    assert expect_map_eq(map, "age", "3", "user").message.contains("absent")
+    let some: Option<i64> = .Some(1)
+    let none: Option<i64> = .None
+    assert expect_some(some, "value").ok
+    assert expect_none(none, "value").ok
+    assert !expect_some(none, "value").ok
+    let ok_r: Result<i64, str> = .Ok(1)
+    let err_r: Result<i64, str> = .Err("bad")
+    assert expect_ok(ok_r, "result").ok
+    assert expect_err(err_r, "result").ok
+    assert !expect_ok(err_r, "result").ok
+}
+
+test "check composition" {
+    assert check_pass().and(check_pass()).ok
+    assert !check_pass().and(check_fail("second")).ok
+    assert check_fail("first").and(check_fail("second")).message == "first"
+    let checks = Vec.new<Check>()
+    checks.push(check_pass())
+    checks.push(check_fail("nope"))
+    assert !all_of(checks).ok
+    assert any_of(checks).ok
+    let only_bad = Vec.new<Check>()
+    only_bad.push(check_fail("a"))
+    only_bad.push(check_fail("b"))
+    assert any_of(only_bad).message.contains("none of 2")
+}
+
+// ---------- suite ----------
+
+test "suite records pass fail skip and report" {
+    let suite = Suite.new("demo")
+    suite.case("adds", || expect_eq_i64(2 + 2, 4, "sum"))
+    suite.case("breaks", || expect_eq_i64(2 + 2, 5, "sum"))
+    suite.skip("later", "waiting on data")
+    assert suite.passed == 1
+    assert suite.failed == 1
+    assert suite.skipped == 1
+    assert suite.total() == 3
+    assert !suite.ok()
+    assert suite.exit_code() == 1
+    let report = suite.report()
+    assert report.contains("# demo")
+    assert report.contains("ok adds")
+    assert report.contains("FAIL breaks: sum: expected 5, got 4")
+    assert report.contains("skip later: waiting on data")
+    assert report.contains("1 passed, 1 failed, 1 skipped, 0 filtered")
+}
+
+test "suite groups nest and unwind" {
+    let suite = Suite.new("grouped")
+    suite.group("outer")
+    suite.group("inner")
+    suite.case("deep", || check_pass())
+    suite.end_group()
+    suite.case("shallow", || check_pass())
+    suite.end_group()
+    suite.case("top", || check_pass())
+    let report = suite.report()
+    assert report.contains("ok outer > inner > deep")
+    assert report.contains("ok outer > shallow")
+    assert report.contains("ok top")
+    assert suite.ok()
+    assert suite.exit_code() == 0
+}
+
+test "suite filter runs matching cases only" {
+    let suite = Suite.new("filtered")
+    suite.only("math")
+    suite.case("math adds", || check_pass())
+    suite.case("text trims", || check_fail("must not run"))
+    assert suite.passed == 1
+    assert suite.failed == 0
+    assert suite.filtered == 1
+}
+
+// ---------- fixtures ----------
+
+test "fixture resets to factory state" {
+    let fixture = Fixture.new(two_items)
+    assert fixture.value.len() == 2
+    fixture.value.push("c")
+    assert fixture.value.len() == 3
+    fixture.reset()
+    assert fixture.value.len() == 2
+    assert fixture.resets == 1
+}
+
+test "named fixtures and factory ids" {
+    let fixtures = Fixtures.new()
+    fixtures.set("payload", "{\"a\":1}")
+    fixtures.set("greeting", "hello")
+    assert fixtures.len() == 2
+    assert fixtures.get("payload") is .Some("{\"a\":1}")
+    assert fixtures.get("absent") is .None
+    assert fixtures.expect("payload").ok
+    assert fixtures.expect("absent").message.contains("payload, greeting")
+    assert expect_vec_eq_str(fixtures.names(), vec_of("payload", "greeting"), "names").ok
+    let factory = Factory.new()
+    assert factory.next_id("user") == "user-1"
+    assert factory.next_id("user") == "user-2"
+    assert factory.next_id("order") == "order-1"
+    assert factory.next_email("example.test") == "user-3@example.test"
+    assert factory.count("user") == 3
+}
+
+// ---------- spy ----------
+
+test "spy records calls and verifies" {
+    let spy = Spy.new("shout", shout)
+    assert spy.call("ana") == "ana!"
+    assert spy.call("budi") == "budi!"
+    assert spy.call("ana") == "ana!"
+    assert spy.call_count() == 3
+    assert spy.arg_at(1) is .Some("budi")
+    assert spy.arg_at(9) is .None
+    assert spy.called_with("ana")
+    assert spy.times_called_with("ana") == 2
+    assert spy.verify_times(3).ok
+    assert spy.verify_called_with("budi").ok
+    assert spy.verify_never_called_with("citra").ok
+    assert !spy.verify_never_called().ok
+    assert spy.verify_order(vec_of3("ana", "budi", "ana")).ok
+    assert spy.verify_subsequence(vec_of("ana", "ana")).ok
+    assert !spy.verify_subsequence(vec_of("budi", "budi")).ok
+    assert spy.verify_called_with("citra").message.contains("[ana, budi, ana]")
+    spy.reset()
+    assert spy.verify_never_called().ok
+}
+
+test "echo spy" {
+    let spy = Spy.echo("echo")
+    assert spy.call("ping") == "ping"
+    assert spy.verify_times(1).ok
+}
+
+// ---------- mock ----------
+
+test "mock stubs exact prefix contains any" {
+    let mock = Mock.new("api")
+    mock.when_exact("ping", "pong")
+    mock.when_prefix("get:", "found")
+    mock.when_contains("secret", "redacted")
+    mock.when_any("fallback-reply")
+    assert mock.call("ping") == "pong"
+    assert mock.call("get:user") == "found"
+    assert mock.call("the secret plan") == "redacted"
+    assert mock.call("whatever") == "fallback-reply"
+    assert mock.call_count() == 4
+    assert mock.verify().ok
+}
+
+test "mock sequences and expectations" {
+    let mock = Mock.new("flaky")
+    let replies = vec_of3("error", "error", "ok")
+    mock.when_exact_sequence("fetch", replies)
+    mock.expect_times("fetch", 4)
+    assert mock.call("fetch") == "error"
+    assert mock.call("fetch") == "error"
+    assert mock.call("fetch") == "ok"
+    assert mock.call("fetch") == "ok"
+    assert mock.verify().ok
+}
+
+test "mock strict mode and unused stubs fail verify" {
+    let mock = Mock.new("strict-api")
+    mock.strict()
+    mock.when_exact("known", "yes")
+    assert mock.call("known") == "yes"
+    assert mock.call("surprise") == ""
+    let verdict = mock.verify()
+    assert !verdict.ok
+    assert verdict.message.contains("unmatched calls [surprise]")
+    let idle = Mock.new("idle")
+    idle.when_exact("never", "called")
+    assert idle.verify().message.contains("never used")
+    let counted = Mock.new("counted")
+    counted.when_any("x")
+    counted.expect_times("a", 2)
+    let _ = counted.call("a")
+    assert counted.verify().message.contains("expected 2 call(s)")
+}
+
+test "mock fallback and reset" {
+    let mock = Mock.new("cache")
+    mock.fallback("cold")
+    assert mock.call("key") == "cold"
+    mock.when_exact("key", "warm")
+    assert mock.call("key") == "warm"
+    mock.reset()
+    assert mock.call_count() == 0
+    assert mock.call("key") == "warm"
+}
+
+// ---------- snapshots ----------
+
+test "snapshot match mismatch and diff" {
+    let snaps = Snapshots.new()
+    snaps.set("greeting", "hello\nana\n")
+    assert snaps.check("greeting", "hello\nana\n").ok
+    let bad = snaps.check("greeting", "hello\nbudi\n")
+    assert !bad.ok
+    assert bad.message.contains("- ana")
+    assert bad.message.contains("+ budi")
+    assert bad.message.contains("  hello")
+}
+
+test "snapshot first recording is reported" {
+    let snaps = Snapshots.new()
+    let first = snaps.check("fresh", "brand new\n")
+    assert !first.ok
+    assert first.message.contains("recorded for the first time")
+    assert snaps.check("fresh", "brand new\n").ok
+    assert snaps.recorded.len() == 1
+    let accepting = Snapshots.new()
+    accepting.accept_new()
+    assert accepting.check("fresh", "brand new\n").ok
+}
+
+test "snapshot normalization and scrubbing" {
+    assert normalize_snapshot("a  \r\nb\t\n\n\n") == "a\nb\n"
+    assert normalize_snapshot("") == ""
+    assert normalize_snapshot("no newline") == "no newline\n"
+    assert scrub_digits("user 123 at 09:30") == "user # at #:#"
+    let snaps = Snapshots.new()
+    snaps.set("doc", "line\n")
+    assert snaps.check("doc", "line   \r\n").ok
+}
+
+test "snapshot serialize parse round trip" {
+    let snaps = Snapshots.new()
+    snaps.set("beta", "second\n")
+    snaps.set("alpha", "first\nlines\n")
+    let text = snaps.serialize()
+    assert text == "=== alpha\nfirst\nlines\n=== beta\nsecond\n"
+    let parsed = Snapshots.parse(text)
+    assert parsed.len() == 2
+    assert expect_vec_eq_str(parsed.names(), vec_of("alpha", "beta"), "names").ok
+    assert parsed.check("alpha", "first\nlines\n").ok
+    assert parsed.check("beta", "second\n").ok
+    snaps.update("beta", "changed\n")
+    assert snaps.check("beta", "changed\n").ok
+}
+
+test "diff lines collapses context" {
+    let diff = diff_lines("1\n2\n3\n4\n5\n6\n", "1\n2\n3\nX\n5\n6\n")
+    assert diff.contains("- 4")
+    assert diff.contains("+ X")
+    assert diff.contains("  3")
+    assert !diff.contains("  1")
+}
+
+// ---------- property ----------
+
+test "rng is deterministic per seed" {
+    let a = Rng.new(42)
+    let b = Rng.new(42)
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        assert a.next_u64() == b.next_u64()
+        i = i + 1
+    }
+    let c = Rng.new(43)
+    let d = Rng.new(42)
+    assert c.next_u64() != d.next_u64()
+    let zero_a = Rng.new(0)
+    let zero_b = Rng.new(0)
+    assert zero_a.next_u64() == zero_b.next_u64()
+}
+
+test "rng ranges and shapes" {
+    let rng = Rng.new(7)
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        let n = rng.i64_in(-5, 5)
+        assert n >= -5 && n <= 5
+        let unit = rng.f64_unit()
+        assert unit >= 0.0 && unit < 1.0
+        i = i + 1
+    }
+    assert rng.i64_in(9, 9) == 9
+    assert rng.u64_below(0) == 0
+    let text = rng.string("ab", 12)
+    assert text.len() <= 12
+    assert rng.string("", 5) == ""
+    let values = rng.vec_i64(5, 0, 9)
+    assert values.len() == 5
+    let shuffled = rng.shuffled_str(vec_of3("a", "b", "c"))
+    assert shuffled.len() == 3
+    assert expect_vec_contains_str(shuffled, "b", "shuffled").ok
+    assert rng.pick_str(vec_of("only", "only")) == "only"
+}
+
+test "property holds and failure replays from seed" {
+    let holds = for_all_pair_i64(99, 300, -500, 500, |a, b| expect_eq_i64(a + b, b + a, "commutes"))
+    assert holds.ok
+    let fails = for_all_i64(1234, 50, 0, 100, |n| expect_lt_i64(n, 10, "small"))
+    assert !fails.ok
+    assert fails.message.contains("seed 1234")
+    assert fails.message.contains("counterexample 10")
+    let replay = for_all_i64(1234, 50, 0, 100, |n| expect_lt_i64(n, 10, "small"))
+    assert replay.message == fails.message
+}
+
+test "property over strings and vectors" {
+    let strings = for_all_str(5, 100, "abc", 8, |s| expect_lte_i64(s.len().to_i64(), 8, "length"))
+    assert strings.ok
+    let vectors = for_all_vec_i64(5, 100, 6, -3, 3, |xs| expect_lte_i64(xs.len().to_i64(), 6, "count"))
+    assert vectors.ok
+    let bad = for_all_str(5, 100, "a", 8, |s| expect_empty_str(s, "empty"))
+    assert !bad.ok
+    assert bad.message.contains("counterexample")
+}
+
+// ---------- http ----------
+
+test "request builders and url" {
+    let req = get_request("/search").with_query("q", "blood").with_query("page", "2").with_header("accept", "application/json")
+    assert req.method == "GET"
+    assert req.url() == "/search?page=2&q=blood"
+    assert req.header("Accept") is .Some("application/json")
+    assert req.query_param("q") is .Some("blood")
+    assert post_request("/items", "body").body == "body"
+    assert put_request("/items/1", "body").method == "PUT"
+    assert patch_request("/items/1", "body").method == "PATCH"
+    assert delete_request("/items/1").method == "DELETE"
+    assert get_request("/plain").url() == "/plain"
+}
+
+test "client with handler records history" {
+    let client = Client.with_handler(sample_app)
+    let list = client.get("/users")
+    assert expect_status(list, 200, "list").ok
+    assert expect_success(list, "list").ok
+    assert expect_header_contains(list, "content-type", "json", "list").ok
+    assert expect_json_field(list.body, "count", "2", "list").ok
+    assert expect_json_field(list.body, "first", "ana", "list").ok
+    let created = client.post("/users", "{}")
+    assert expect_status(created, 201, "create").ok
+    assert expect_header(created, "location", "/users/3", "create").ok
+    assert expect_json_field(created.body, "created", "true", "create").ok
+    let absent = client.get("/nope")
+    assert expect_status(absent, 404, "absent").ok
+    assert !expect_success(absent, "absent").ok
+    assert client.request_count() == 3
+    assert client.verify_requested("POST", "/users").ok
+    assert !client.verify_requested("DELETE", "/users").ok
+    let last = client.last_request()
+    assert last is .Some(_)
+}
+
+test "client route table with params" {
+    let client = Client.with_routes()
+    client.route("GET", "/users/:id", 200, "user {id}")
+    client.route("DELETE", "/users/:id", 204, "")
+    let found = client.get("/users/42")
+    assert expect_status(found, 200, "show").ok
+    assert expect_body_eq(found, "user 42", "show").ok
+    assert expect_status(client.delete("/users/42"), 204, "remove").ok
+    let absent = client.get("/teams/1")
+    assert expect_status(absent, 404, "absent").ok
+    assert expect_body_contains(absent, "GET /teams/1", "absent").ok
+}
+
+test "json field extraction" {
+    assert json_field("{\"a\": 1, \"b\": \"two\", \"c\": false}", "a") is .Some("1")
+    assert json_field("{\"a\": 1, \"b\": \"two\"}", "b") is .Some("two")
+    assert json_field("{\"c\": false}", "c") is .Some("false")
+    assert json_field("{\"a\": 1}", "z") is .None
+    assert expect_json_field("{\"a\":1}", "z", "1", "doc").message.contains("absent")
+}
+
+test "response helpers" {
+    let resp = Response.text(301, "moved").with_header("location", "/new")
+    assert resp.is_redirect()
+    assert !resp.is_success()
+    assert resp.header("Location") is .Some("/new")
+    assert resp.header("x-absent") is .None
+}
+
+// ---------- coverage ----------
+
+test "coverage percent uncovered and gate" {
+    let coverage = Coverage.new()
+    coverage.declare("app.blood", 10)
+    coverage.hit_range("app.blood", 1, 8)
+    coverage.hit("app.blood", 8)
+    coverage.hit("app.blood", 99)
+    assert coverage.lines_hit("app.blood") == 8
+    assert expect_near(coverage.percent("app.blood"), 80.0, 0.001, "percent").ok
+    let uncovered = coverage.uncovered("app.blood")
+    assert uncovered.len() == 2
+    assert uncovered[0] == 9
+    assert uncovered[1] == 10
+    assert coverage.gate(80.0).ok
+    assert !coverage.gate(90.0).ok
+    assert coverage.gate(90.0).message.contains("80.0%")
+}
+
+test "coverage branches merge and reports" {
+    let first = Coverage.new()
+    first.declare("a.blood", 4)
+    first.hit_range("a.blood", 1, 2)
+    first.branch("a.blood", true)
+    first.branch("a.blood", false)
+    let second = Coverage.new()
+    second.declare("a.blood", 4)
+    second.hit_range("a.blood", 3, 4)
+    second.declare("b.blood", 2)
+    second.hit("b.blood", 1)
+    first.merge(second)
+    assert expect_near(first.percent("a.blood"), 100.0, 0.001, "a").ok
+    assert expect_near(first.branch_percent("a.blood"), 50.0, 0.001, "branches").ok
+    assert expect_near(first.overall_percent(), 83.333, 0.01, "overall").ok
+    let report = first.report()
+    assert report.contains("a.blood: 100.0% lines (4/4), 50.0% branches")
+    assert report.contains("b.blood: 50.0% lines (1/2)")
+    assert report.contains("uncovered: 2")
+    assert report.contains("overall: 83.3%")
+    let json = first.report_json()
+    assert json.contains("\"overall_percent\":83.3")
+    assert expect_json_field(json, "overall_percent", "83.3", "coverage").ok
+    assert format_percent(87.55) == "87.6"
+    assert format_percent(100.0) == "100.0"
+}
+
+test "coverage of undeclared files" {
+    let coverage = Coverage.new()
+    coverage.hit("fresh.blood", 3)
+    assert coverage.lines_total("fresh.blood") == 3
+    assert coverage.lines_hit("fresh.blood") == 1
+    assert expect_near(coverage.percent("absent.blood"), 100.0, 0.001, "absent").ok
+    assert coverage.uncovered("absent.blood").is_empty()
+}
