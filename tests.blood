@@ -139,9 +139,9 @@ test "suite records pass fail skip and report" {
     suite.case("adds", || expect_eq_i64(2 + 2, 4, "sum"))
     suite.case("breaks", || expect_eq_i64(2 + 2, 5, "sum"))
     suite.skip("later", "waiting on data")
-    assert suite.passed == 1
-    assert suite.failed == 1
-    assert suite.skipped == 1
+    assert suite.passed_count() == 1
+    assert suite.failed_count() == 1
+    assert suite.skipped_count() == 1
     assert suite.total() == 3
     assert !suite.ok()
     assert suite.exit_code() == 1
@@ -175,9 +175,9 @@ test "suite filter runs matching cases only" {
     suite.only("math")
     suite.case("math adds", || check_pass())
     suite.case("text trims", || check_fail("must not run"))
-    assert suite.passed == 1
-    assert suite.failed == 0
-    assert suite.filtered == 1
+    assert suite.passed_count() == 1
+    assert suite.failed_count() == 0
+    assert suite.filtered_count() == 1
 }
 
 // ---------- fixtures ----------
@@ -189,7 +189,7 @@ test "fixture resets to factory state" {
     assert fixture.value.len() == 3
     fixture.reset()
     assert fixture.value.len() == 2
-    assert fixture.resets == 1
+    assert fixture.resets_count() == 1
 }
 
 test "named fixtures and factory ids" {
@@ -316,8 +316,13 @@ test "snapshot first recording is reported" {
     let first = snaps.check("fresh", "brand new\n")
     assert !first.ok
     assert first.message.contains("recorded for the first time")
+    // A retry in the same run must not bless the unreviewed text.
+    assert !snaps.check("fresh", "brand new\n").ok
+    assert snaps.check("fresh", "brand new\n").message.contains("pending review")
+    assert snaps.recorded_names().len() == 1
+    assert snaps.pending_names().len() == 1
+    assert snaps.reviewed("fresh").ok
     assert snaps.check("fresh", "brand new\n").ok
-    assert snaps.recorded.len() == 1
     let accepting = Snapshots.new()
     accepting.accept_new()
     assert accepting.check("fresh", "brand new\n").ok
@@ -344,8 +349,14 @@ test "snapshot serialize parse round trip" {
     assert expect_vec_eq_str(parsed.names(), vec_of("alpha", "beta"), "names").ok
     assert parsed.check("alpha", "first\nlines\n").ok
     assert parsed.check("beta", "second\n").ok
-    snaps.update("beta", "changed\n")
+    let updated = snaps.update("beta", "changed\n")
+    assert !updated.ok
+    assert updated.message.contains("- second")
+    assert updated.message.contains("+ changed")
+    assert !snaps.check("beta", "changed\n").ok
+    assert snaps.reviewed("beta").ok
     assert snaps.check("beta", "changed\n").ok
+    assert snaps.update("beta", "changed\n").ok
 }
 
 test "diff lines collapses context" {
@@ -400,22 +411,22 @@ test "rng ranges and shapes" {
 }
 
 test "property holds and failure replays from seed" {
-    let holds = for_all_pair_i64(99, 300, -500, 500, |a, b| expect_eq_i64(a + b, b + a, "commutes"))
+    let holds = for_all_pair_i64(99, 300, -500, 500, | a, b | expect_eq_i64(a + b, b + a, "commutes"))
     assert holds.ok
-    let fails = for_all_i64(1234, 50, 0, 100, |n| expect_lt_i64(n, 10, "small"))
-    assert !fails.ok
-    assert fails.message.contains("seed 1234")
-    assert fails.message.contains("counterexample 10")
-    let replay = for_all_i64(1234, 50, 0, 100, |n| expect_lt_i64(n, 10, "small"))
-    assert replay.message == fails.message
+    let fails = for_all_i64(1234, 50, 0, 100, | n | expect_lt_i64(n, 10, "small"))
+    assert !fails .ok
+    assert fails .message.contains("seed 1234")
+    assert fails .message.contains("counterexample 10")
+    let replay = for_all_i64(1234, 50, 0, 100, | n | expect_lt_i64(n, 10, "small"))
+    assert replay.message == fails .message
 }
 
 test "property over strings and vectors" {
-    let strings = for_all_str(5, 100, "abc", 8, |s| expect_lte_i64(s.len().to_i64(), 8, "length"))
+    let strings = for_all_str(5, 100, "abc", 8, | s | expect_lte_i64(s.len().to_i64(), 8, "length"))
     assert strings.ok
-    let vectors = for_all_vec_i64(5, 100, 6, -3, 3, |xs| expect_lte_i64(xs.len().to_i64(), 6, "count"))
+    let vectors = for_all_vec_i64(5, 100, 6, -3, 3, | xs | expect_lte_i64(xs.len().to_i64(), 6, "count"))
     assert vectors.ok
-    let bad = for_all_str(5, 100, "a", 8, |s| expect_empty_str(s, "empty"))
+    let bad = for_all_str(5, 100, "a", 8, | s | expect_empty_str(s, "empty"))
     assert !bad.ok
     assert bad.message.contains("counterexample")
 }
@@ -569,13 +580,13 @@ test "suite and all_of cannot pass vacuously" {
 }
 
 test "property runners reject zero cases" {
-    assert !for_all_i64(1, 0, 0, 10, |n| check_pass()).ok
-    assert !for_all_pair_i64(1, 0, 0, 10, |a, b| check_pass()).ok
-    assert !for_all_str(1, 0, "ab", 4, |s| check_pass()).ok
-    assert !for_all_vec_i64(1, 0, 4, 0, 10, |xs| check_pass()).ok
-    assert !for_all_bytes(1, 0, 8, |data| check_pass()).ok
-    assert for_all_i64(1, 0, 0, 10, |n| check_pass()).message.contains("vacuous")
-    assert !for_all_str(1, 10, "", 4, |s| check_pass()).ok
+    assert !for_all_i64(1, 0, 0, 10, | n | check_pass()).ok
+    assert !for_all_pair_i64(1, 0, 0, 10, | a, b | check_pass()).ok
+    assert !for_all_str(1, 0, "ab", 4, | s | check_pass()).ok
+    assert !for_all_vec_i64(1, 0, 4, 0, 10, | xs | check_pass()).ok
+    assert !for_all_bytes(1, 0, 8, | data | check_pass()).ok
+    assert for_all_i64(1, 0, 0, 10, | n | check_pass()).message.contains("vacuous")
+    assert !for_all_str(1, 10, "", 4, | s | check_pass()).ok
 }
 
 test "rng bytes and multibyte alphabet" {
@@ -583,7 +594,7 @@ test "rng bytes and multibyte alphabet" {
     let data = rng.bytes(32)
     assert data.len() <= 32
     assert rng.bytes_exact(5).len() == 5
-    let verdict = for_all_bytes(3, 100, 16, |bytes| expect_lte_i64(bytes.len().to_i64(), 16, "bounded"))
+    let verdict = for_all_bytes(3, 100, 16, | bytes | expect_lte_i64(bytes.len().to_i64(), 16, "bounded"))
     assert verdict.ok
     // Multibyte alphabet: whole characters only, never invalid UTF-8
     // collapsing to "".
@@ -611,19 +622,19 @@ test "rng bytes and multibyte alphabet" {
 }
 
 test "shrinking str vec bytes and pair counterexamples" {
-    let str_fail = for_all_str(5, 100, "a", 8, |s| expect_lt_i64(s.len().to_i64(), 3, "short"))
+    let str_fail = for_all_str(5, 100, "a", 8, | s | expect_lt_i64(s.len().to_i64(), 3, "short"))
     assert !str_fail.ok
     assert str_fail.message.contains("counterexample \"aaa\"")
-    let vec_fail = for_all_vec_i64(5, 100, 6, 0, 9, |xs| expect_lt_i64(xs.len().to_i64(), 2, "short"))
+    let vec_fail = for_all_vec_i64(5, 100, 6, 0, 9, | xs | expect_lt_i64(xs.len().to_i64(), 2, "short"))
     assert !vec_fail.ok
     assert vec_fail.message.contains("counterexample [")
-    let bytes_fail = for_all_bytes(5, 100, 8, |data| expect_lt_i64(data.len().to_i64(), 2, "short"))
+    let bytes_fail = for_all_bytes(5, 100, 8, | data | expect_lt_i64(data.len().to_i64(), 2, "short"))
     assert !bytes_fail.ok
     assert bytes_fail.message.contains("counterexample hex:")
-    let pair_fail = for_all_pair_i64(5, 200, 0, 50, |a, b| expect_lt_i64(a + b, 10, "small sum"))
+    let pair_fail = for_all_pair_i64(5, 200, 0, 50, | a, b | expect_lt_i64(a + b, 10, "small sum"))
     assert !pair_fail.ok
     assert pair_fail.message.contains("counterexample (")
-    let replay = for_all_pair_i64(5, 200, 0, 50, |a, b| expect_lt_i64(a + b, 10, "small sum"))
+    let replay = for_all_pair_i64(5, 200, 0, 50, | a, b | expect_lt_i64(a + b, 10, "small sum"))
     assert replay.message == pair_fail.message
     assert escape_str("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
 }
@@ -733,9 +744,9 @@ test "fuzz harness rejects vacuous runs and bad corpus seeds" {
     assert !fuzz_bytes(1, 0, 16, corpus, frame_invariant).ok
     assert !fuzz_bytes(1, 10, 0, corpus, frame_invariant).ok
     assert !fuzz_bytes(1, 10, 16, Corpus.new(), frame_invariant).ok
-    assert !fuzz_str(1, 0, 16, corpus, |s| check_pass()).ok
-    assert !fuzz_segments(1, 0, vec_of("a.b.c", "x.y.z"), |s| check_pass()).ok
-    assert !fuzz_segments(1, 10, Vec.new<str>(), |s| check_pass()).ok
+    assert !fuzz_str(1, 0, 16, corpus, | s | check_pass()).ok
+    assert !fuzz_segments(1, 0, vec_of("a.b.c", "x.y.z"), | s | check_pass()).ok
+    assert !fuzz_segments(1, 10, Vec.new<str>(), | s | check_pass()).ok
     let poisoned = Corpus.new()
     let bad = Vec.new<u8>()
     bad.push(255)
@@ -757,8 +768,8 @@ test "truncate sweep covers every prefix" {
     record.push(65)
     record.push(66)
     assert truncate_sweep(record, frame_invariant).ok
-    let torn = truncate_sweep(record, |data| {
-        if data.len() == 5 { check_fail("torn record visible") } else { check_pass() }
+    let torn = truncate_sweep(record, | data | {
+            if data.len() == 5 { check_fail("torn record visible") } else { check_pass() }
     })
     assert !torn.ok
     assert torn.message.contains("prefix 5/6")
@@ -767,18 +778,18 @@ test "truncate sweep covers every prefix" {
 
 test "fuzz segments catches alg-style confusion" {
     let corpus = vec_of("aaa.bbb.ccc", "ddd.eee.fff")
-    let strict = fuzz_segments(9, 300, corpus, |token| {
-        if token == "aaa.bbb.ccc" || token == "ddd.eee.fff" {
-            check_pass()
-        } else if split_count(token) == 3 && token.contains("none") {
-            check_fail("accepted alg confusion")
-        } else {
-            check_pass()
-        }
+    let strict = fuzz_segments(9, 300, corpus, | token | {
+            if token == "aaa.bbb.ccc" || token == "ddd.eee.fff" {
+                check_pass()
+            } else if split_count(token) == 3 && token.contains("none") {
+                check_fail("accepted alg confusion")
+            } else {
+                check_pass()
+            }
     })
     assert !strict.ok
     assert strict.message.contains("counterexample")
-    let clean = fuzz_segments(9, 300, corpus, |token| check_pass())
+    let clean = fuzz_segments(9, 300, corpus, | token | check_pass())
     assert clean.ok
 }
 
@@ -822,21 +833,613 @@ test "differential corpus verdict and generated" {
     assert !mismatch.ok
     assert mismatch.message.contains("oracle \"3\" != subject \"1\"")
     assert !differential_str_corpus(Vec.new<str>(), oracle_count_a, subject_count_a).ok
-    assert differential_verdict_corpus(inputs, |s| s.contains("a"), |s| oracle_count_a(s) != "0").ok
-    let verdict_mismatch = differential_verdict_corpus(inputs, |s| s.contains("a"), |s| s.contains("z"))
+    assert differential_verdict_corpus(inputs, | s | s.contains("a"), | s | oracle_count_a(s) != "0").ok
+    let verdict_mismatch = differential_verdict_corpus(inputs, | s | s.contains("a"), | s | s.contains("z"))
     assert !verdict_mismatch.ok
     assert verdict_mismatch.message.contains("oracle accepts=")
     let corpus = Corpus.new()
     corpus.add_str("banana")
     corpus.add_str("xyz")
-    let generated = differential_bytes(4, 200, 32, corpus, |data| oracle_count_a(std.text.from_utf8_lossy(data)), |data| subject_count_a(std.text.from_utf8_lossy(data)))
+    let generated = differential_bytes(4, 200, 32, corpus, | data | oracle_count_a(std.text.from_utf8_lossy(data)), | data | subject_count_a(std.text.from_utf8_lossy(data)))
     assert generated.ok
-    let divergent = differential_bytes(4, 200, 32, corpus, |data| oracle_count_a(std.text.from_utf8_lossy(data)), |data| buggy_count_a(std.text.from_utf8_lossy(data)))
+    let divergent = differential_bytes(4, 200, 32, corpus, | data | oracle_count_a(std.text.from_utf8_lossy(data)), | data | buggy_count_a(std.text.from_utf8_lossy(data)))
     assert !divergent.ok
     assert divergent.message.contains("counterexample hex:")
-    assert !differential_bytes(4, 0, 32, corpus, |data| "x".clone(), |data| "x".clone()).ok
-    assert differential_i64(4, 200, -100, 100, |n| n * 2, |n| n + n).ok
-    let int_divergent = differential_i64(4, 200, 0, 100, |n| n * 2, |n| if n > 10 { n } else { n * 2 })
+    assert !differential_bytes(4, 0, 32, corpus, | data | "x".clone(), | data | "x".clone()).ok
+    assert differential_i64(4, 200, -100, 100, | n | n * 2, | n | n + n).ok
+    let int_divergent = differential_i64(4, 200, 0, 100, | n | n * 2, | n | if n > 10 { n } else { n * 2 })
     assert !int_divergent.ok
     assert int_divergent.message.contains("counterexample 11")
+}
+
+// ---------- checked-in hex corpus + line fuzz + crossover ----------
+
+test "hex corpus round trips seeds including empty and pasted counterexamples" {
+    let corpus = Corpus.new()
+    corpus.add_str("seed-frame")
+    corpus.add(Vec.new<u8>())
+    let raw = Vec.new<u8>()
+    raw.push(0)
+    raw.push(255)
+    raw.push(16)
+    corpus.add(raw)
+    let text = corpus.to_hex_lines()
+    assert text.contains("hex:736565642d6672616d65")
+    assert text.contains("hex:\n")
+    assert text.contains("hex:00ff10")
+    let parsed = parse_hex_corpus("# regression corpus\n\n${text}")
+    assert parsed.check.ok
+    assert parsed.corpus.len() == 3
+    assert parsed.corpus.to_hex_lines() == text
+    assert parsed.corpus.total_bytes() == corpus.total_bytes()
+    // The exact spelling a failure message prints pastes back in.
+    let pasted = Corpus.new()
+    assert pasted.add_hex("hex:deadBEEF").ok
+    assert pasted.add_hex("00ff").ok
+    assert pasted.len() == 2
+    assert bytes_hex(pasted.get(0)) == "deadbeef"
+}
+
+test "hex corpus rejects typos all-or-nothing and vacuous text" {
+    let odd = parse_hex_corpus("hex:00ff\nhex:abc\n")
+    assert !odd.check.ok
+    assert odd.check.message.contains("line 2")
+    assert odd.corpus.is_empty()
+    let bad_digit = parse_hex_corpus("hex:00zz\n")
+    assert !bad_digit.check.ok
+    assert bad_digit.corpus.is_empty()
+    assert !parse_hex_corpus("# only comments\n\n").check.ok
+    assert !parse_hex_corpus("").check.ok
+    let corpus = Corpus.new()
+    assert !corpus.add_hex("hex:0").ok
+    assert !corpus.add_hex("nope!").ok
+    assert corpus.is_empty()
+}
+
+test "corpus add_unique dedups byte-for-byte" {
+    let corpus = Corpus.new()
+    let a = Vec.new<u8>()
+    a.push(1)
+    a.push(2)
+    assert corpus.add_unique(a)
+    assert !corpus.add_unique(a)
+    corpus.add_str("xy")
+    assert corpus.len() == 2
+    assert corpus.total_bytes() == 4
+}
+
+test "crossover splices prefix of a to suffix of b within bound" {
+    let seed: u64 = 0
+    loop {
+        if seed >= 50 { break }
+        let rng = Rng.new(seed)
+        let out = crossover_bytes(mut rng, bytes_of_str("AAAA"), bytes_of_str("BBBB"), 8)
+        assert out.len() <= 8
+        // Some As then some Bs, never interleaved.
+        let seen_b = false
+        let i: u64 = 0
+        loop {
+            if i >= out.len() { break }
+            if out[i] == 66 { seen_b = true }
+            if out[i] == 65 { assert !seen_b }
+            i = i + 1
+        }
+        let bounded = crossover_bytes(
+            mut rng, bytes_of_str("AAAAAAAA"), bytes_of_str("BBBBBBBB"), 3
+        )
+        assert bounded.len() <= 3
+        seed = seed + 1
+    }
+}
+
+fn bytes_of_str(text: str) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        bytes.push(text.byte(i))
+        i = i + 1
+    }
+    bytes
+}
+
+fn header_invariant(text: str) -> Check {
+    // Strict shape: every non-empty line is `Name: value`. A parser
+    // that accepts a separator-less line is the bug this catches.
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > text.len() { break }
+        if i == text.len() || text.byte(i) == 10 {
+            let line = text[start..i].clone()
+            if !line.is_empty() && !line.contains(":") {
+                return check_fail("accepted header line without colon: \"${escape_str(line)}\"")
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+test "fuzz lines catches separator-less header acceptance" {
+    let corpus = vec_of(
+        "Host: example.test\nContent-Length: 5\n",
+        "Accept: text/plain\nX-Trace: abc\n"
+    )
+    let verdict = fuzz_lines(11, 300, 512, corpus, header_invariant)
+    assert !verdict.ok
+    assert verdict.message.contains("seed 11")
+    assert verdict.message.contains("counterexample")
+    let replay = fuzz_lines(11, 300, 512, corpus, header_invariant)
+    assert replay.message == verdict.message
+    // Bound is honored on every generated input.
+    let bounded = fuzz_lines(11, 300, 64, corpus, | text | {
+            if text.len() > 64 { check_fail("input exceeded max_len") } else { check_pass() }
+    })
+    assert bounded.ok
+    assert !fuzz_lines(1, 0, 64, corpus, header_invariant).ok
+    assert !fuzz_lines(1, 10, 0, corpus, header_invariant).ok
+    assert !fuzz_lines(1, 10, 64, Vec.new<str>(), header_invariant).ok
+    let poisoned = vec_of("Host example.test\n", "Accept: text/plain\n")
+    let seed_verdict = fuzz_lines(3, 10, 512, poisoned, header_invariant)
+    assert !seed_verdict.ok
+    assert seed_verdict.message.contains("corpus seed 0")
+}
+
+// ---------- differential r2: verdict integrity ----------
+
+test "r2 late repeated or empty suite filter fails closed" {
+    let late = Suite.new("late")
+    late.case("trivial", || check_pass())
+    late.only("nothing-matches")
+    late.case("real", || check_fail("boom"))
+    assert !late.ok()
+    assert late.exit_code() == 1
+    assert late.report().contains("filter declared after")
+    let twice = Suite.new("twice")
+    twice.only("math")
+    twice.only("")
+    twice.case("math ok", || check_pass())
+    assert !twice.ok()
+    let empty = Suite.new("empty-filter")
+    empty.only("")
+    empty.case("anything", || check_pass())
+    assert !empty.ok()
+    assert empty.report().contains("filter is empty")
+}
+
+test "r2 skip respects filter and strict verdict rejects skip or filter" {
+    let suite = Suite.new("strict")
+    suite.only("math")
+    suite.case("math ok", || check_pass())
+    suite.skip("text broken", "later")
+    assert suite.skipped_count() == 0
+    assert suite.filtered_count() == 1
+    assert suite.ok()
+    assert !suite.ok_strict()
+    assert suite.exit_code_strict() == 1
+    let skipped = Suite.new("skipped")
+    skipped.case("ok", || check_pass())
+    skipped.skip("broken", "later")
+    assert skipped.ok()
+    assert !skipped.ok_strict()
+    let clean = Suite.new("clean")
+    clean.case("ok", || check_pass())
+    assert clean.ok_strict()
+    assert clean.exit_code_strict() == 0
+}
+
+test "r2 duplicate case name cannot retry-mask a verdict" {
+    let suite = Suite.new("dup")
+    suite.case("same", || check_fail("boom"))
+    suite.case("same", || check_pass())
+    assert suite.passed_count() == 0
+    assert suite.failed_count() == 2
+    assert !suite.ok()
+    assert suite.report().contains("duplicate case name")
+}
+
+test "r2 group separator in name and unclosed group do not leak" {
+    let suite = Suite.new("groups")
+    suite.group("a > b")
+    suite.case("one", || check_pass())
+    suite.end_group()
+    suite.case("two", || check_pass())
+    assert suite.report().contains("ok a > b > one")
+    assert suite.report().contains("ok two")
+    assert suite.ok()
+    let unclosed = Suite.new("unclosed")
+    unclosed.group("outer")
+    unclosed.case("one", || check_pass())
+    assert !unclosed.ok()
+    assert unclosed.report().contains("unclosed group")
+    let extra = Suite.new("extra")
+    extra.case("one", || check_pass())
+    extra.end_group()
+    assert !extra.ok()
+}
+
+test "r2 suite reset clears verdict filter and names" {
+    let suite = Suite.new("reuse")
+    suite.only("math")
+    suite.case("math bad", || check_fail("boom"))
+    suite.case("text", || check_pass())
+    assert !suite.ok()
+    suite.reset()
+    suite.case("math bad", || check_pass())
+    assert suite.ok_strict()
+    assert suite.passed_count() == 1
+    assert suite.filtered_count() == 0
+}
+
+test "r2 snapshot set and fixtures set refuse silent overwrite" {
+    let snaps = Snapshots.new()
+    assert snaps.set("n", "good\n").ok
+    assert snaps.set("n", "good\n").ok
+    assert !snaps.set("n", "evil\n").ok
+    assert snaps.check("n", "good\n").ok
+    let fixtures = Fixtures.new()
+    assert fixtures.set("payload", "good").ok
+    assert !fixtures.set("payload", "evil").ok
+    assert fixtures.get("payload") is .Some("good")
+}
+
+test "r2 snapshot serialize cannot forge entries and names are validated" {
+    let snaps = Snapshots.new()
+    assert snaps.set("a", "x\n=== forged\ny\n\\=== also body\n").ok
+    let parsed = Snapshots.parse(snaps.serialize())
+    assert parsed.verify().ok
+    assert parsed.len() == 1
+    assert parsed.check("a", "x\n=== forged\ny\n\\=== also body\n").ok
+    assert !snaps.set("a\n=== forged2", "z\n").ok
+    assert !snaps.set(" padded ", "z\n").ok
+    assert !snaps.set("", "z\n").ok
+    assert !snaps.check("", "z\n").ok
+}
+
+test "r2 snapshot parse duplicate or junk fails every check" {
+    let dup = Snapshots.parse("=== a\ngood\n=== a\nevil\n")
+    assert !dup.verify().ok
+    assert !dup.check("a", "good\n").ok
+    assert !dup.check("a", "evil\n").ok
+    let junk = Snapshots.parse("junk before\n=== a\ngood\n")
+    assert !junk.verify().ok
+    assert !junk.check("a", "good\n").ok
+    let empty_name = Snapshots.parse("===\ngood\n")
+    assert !empty_name.verify().ok
+}
+
+test "r2 snapshot accept_new can be turned back off" {
+    let snaps = Snapshots.new()
+    snaps.accept_new()
+    assert snaps.check("a", "one\n").ok
+    snaps.require_review()
+    assert !snaps.check("b", "two\n").ok
+    assert !snaps.check("b", "two\n").ok
+    assert snaps.reviewed("b").ok
+    assert snaps.check("b", "two\n").ok
+    assert !snaps.reviewed("b").ok
+}
+
+test "r2 mock reset clears expectations strict and fallback" {
+    let mock = Mock.new("api")
+    mock.strict()
+    mock.fallback("cold")
+    mock.when_exact("k", "v")
+    mock.expect_times("k", 1)
+    assert mock.call("k") == "v"
+    assert mock.verify().ok
+    mock.reset()
+    // No expectation, strictness or fallback leaks into the next test;
+    // the stub definition (the mock's shape) is kept.
+    assert mock.call("unmatched") == ""
+    assert mock.call("k") == "v"
+    assert mock.verify().ok
+}
+
+test "r2 client reset clears history" {
+    let client = Client.with_routes()
+    client.route("GET", "/health", 200, "ok")
+    let _ = client.get("/health")
+    assert client.verify_requested("GET", "/health").ok
+    client.reset()
+    assert client.request_count() == 0
+    assert !client.verify_requested("GET", "/health").ok
+    assert client.last_request() is .None
+}
+
+test "r2 coverage gate rejects zero hits bad minimums and phantom branches" {
+    let coverage = Coverage.new()
+    coverage.declare("a.blood", 100)
+    assert !coverage.gate(0.0).ok
+    coverage.hit("a.blood", 1)
+    assert coverage.gate(0.0).ok
+    assert !coverage.gate(-1.0).ok
+    assert !coverage.gate(101.0).ok
+    assert !coverage.gate(0.0 / 0.0).ok
+    assert format_percent(0.0 / 0.0) == "0.0"
+    let phantom = Coverage.new()
+    phantom.branch_at("ghost.blood", 1, true)
+    phantom.branch("ghost.blood", true)
+    assert phantom.file_count() == 0
+    assert !phantom.gate_full(0.0, 0.0, 1).ok
+    let no_branches = Coverage.new()
+    no_branches.declare("a.blood", 2)
+    no_branches.hit("a.blood", 1)
+    assert !no_branches.gate_full(0.0, 0.0, 1).ok
+}
+
+test "r2 coverage totals and hit_range are bounded" {
+    let coverage = Coverage.new()
+    coverage.declare("a.blood", 18446744073709551615)
+    assert coverage.lines_total("a.blood") == MAX_COVERAGE_LINES
+    let small = Coverage.new()
+    small.declare("a.blood", 4)
+    small.hit_range("a.blood", 1, 18446744073709551615)
+    assert small.lines_hit("a.blood") == 4
+    small.hit_range("absent.blood", 1, 18446744073709551615)
+    assert small.file_count() == 1
+}
+
+test "r2 vacuous assertions fail" {
+    assert !expect_contains("anything", "", "x").ok
+    assert !expect_not_contains("anything", "", "x").ok
+    assert !expect_starts_with("anything", "", "x").ok
+    assert !expect_ends_with("anything", "", "x").ok
+    assert !expect_contains_all("anything", Vec.new<str>(), "x").ok
+    assert !expect_near(0.0, 1000000.0, 1.0 / 0.0, "x").ok
+    assert !expect_near(0.0, 0.0, 0.0 / 0.0, "x").ok
+    assert !expect_near(0.0 / 0.0, 0.0, 1.0, "x").ok
+    assert !expect_near(0.0, 1.0, -1.0, "x").ok
+    assert expect_near(1.0, 1.0, 0.0, "x").ok
+}
+
+test "r2 unbounded cases and max_len fail instead of hanging" {
+    let huge: u64 = 18446744073709551615
+    assert !for_all_i64(1, huge, 0, 10, |n| check_pass()).ok
+    assert for_all_i64(1, huge, 0, 10, |n| check_pass()).message.contains("MAX_CASES")
+    assert !for_all_str(1, huge, "ab", 4, |s| check_pass()).ok
+    assert !differential_i64(1, huge, 0, 10, |n| n, |n| n).ok
+    let corpus = Corpus.new()
+    corpus.add_str("seed")
+    assert !fuzz_bytes(1, huge, 64, corpus, |data| check_pass()).ok
+    assert !fuzz_bytes(1, 10, huge, corpus, |data| check_pass()).ok
+    assert !fuzz_segments(1, huge, vec_of("a.b", "c.d"), |s| check_pass()).ok
+    assert !differential_bytes(1, 10, huge, corpus, |data| "x", |data| "x").ok
+}
+
+// ---------- differential r3 ----------
+
+test "r3 suite report cannot forge lines and empty names fail" {
+    let s = Suite.new("run\n9 passed, 0 failed, 0 skipped, 0 filtered")
+    s.case("evil\nok forged", || check_fail("boom\nok also-forged"))
+    assert !s.report().contains("\nok forged")
+    assert !s.report().contains("\n9 passed, 0 failed")
+    assert s.report().contains("\\nok forged")
+    assert !s.ok()
+    let unnamed = Suite.new("")
+    unnamed.case("one", || check_pass())
+    assert !unnamed.ok()
+    assert unnamed.report().contains("FAIL suite name is empty")
+    let e = Suite.new("e")
+    e.case("", || check_pass())
+    e.skip("  ", "later")
+    assert e.passed_count() == 0
+    assert e.skipped_count() == 0
+    assert e.failed_count() == 2
+    let g = Suite.new("g")
+    g.group("")
+    g.case("one", || check_pass())
+    g.end_group()
+    assert g.passed_count() == 1
+    assert g.failed_count() == 1
+    assert !g.ok()
+    let fixtures = Fixtures.new()
+    assert !fixtures.set("", "v").ok
+}
+
+test "r3 property vacuous shapes fail and shrink survives full width" {
+    assert !for_all_i64(1, 10, 10, 0, |n| check_pass()).ok
+    assert !for_all_pair_i64(1, 10, 10, 0, |a, b| check_pass()).ok
+    assert !for_all_str(1, 10, "ab", 0, |s| check_pass()).ok
+    assert !for_all_bytes(1, 10, 0, |b| check_pass()).ok
+    assert !for_all_vec_i64(1, 10, 0, 0, 9, |v| check_pass()).ok
+    assert !for_all_vec_i64(1, 10, 3, 9, 0, |v| check_pass()).ok
+    assert !differential_i64(1, 10, 10, 0, |n| n, |n| n).ok
+    // A single-point range is a legitimate boundary property.
+    assert for_all_i64(1, 10, 5, 5, |n| expect_eq_i64(n, 5, "point")).ok
+    let lo: i64 = -9223372036854775807 - 1
+    let hi: i64 = 9223372036854775807
+    let v = for_all_i64(7, 50, lo, hi, |n| expect_lte_i64(n, 0, "nonpos"))
+    assert !v.ok
+    assert v.message.contains("counterexample 1 ")
+    let pair = for_all_pair_i64(7, 50, lo, hi, |a, b| expect_lte_i64(a, 0, "nonpos"))
+    assert !pair.ok
+    assert pair.message.contains("counterexample (1,")
+    let vec = for_all_vec_i64(7, 50, 4, lo, hi, |items| expect_true(items.is_empty(), "empty"))
+    assert !vec.ok
+    let diff = differential_i64(7, 50, lo, hi, |n| if n <= 0 { n } else { 1 }, |n| n)
+    assert !diff.ok
+    // n=1 still agrees (oracle 1, subject 1); divergence starts at 2.
+    assert diff.message.contains("counterexample 2 ")
+}
+
+test "r3 mock empty sequence vacuous verify and empty patterns" {
+    assert !Mock.new("m").verify().ok
+    let strict_only = Mock.new("s")
+    strict_only.strict()
+    assert strict_only.verify().ok
+    let seq = Mock.new("seq")
+    seq.strict()
+    seq.fallback("fb")
+    seq.when_exact_sequence("k", Vec.new<str>())
+    assert seq.call("k") == "fb"
+    assert !seq.verify().ok
+    let shadow = Mock.new("shadow")
+    shadow.when_prefix("", "any")
+    shadow.when_exact("k", "v")
+    assert shadow.call("k") == "v"
+    assert !shadow.verify().ok
+    let contains = Mock.new("contains")
+    contains.when_contains("", "any")
+    assert contains.call("zzz") == ""
+    assert !contains.verify().ok
+    let exact_empty = Mock.new("exact")
+    exact_empty.when_exact("", "empty-arg")
+    assert exact_empty.call("") == "empty-arg"
+    assert exact_empty.verify().ok
+    let spy = Spy.echo("spy")
+    let _ = spy.call("a")
+    assert !spy.verify_subsequence(Vec.new<str>()).ok
+    assert Spy.echo("fresh").verify_order(Vec.new<str>()).ok
+}
+
+test "r3 client route params template query and headers" {
+    let c = Client.with_routes()
+    c.route("GET", "/users/:id", 200, "user {id}")
+    assert c.get("/users/").status == 404
+    assert c.get("/users/a%2Fb").body == "user a%2Fb"
+    let dup = Client.with_routes()
+    dup.route("GET", "/:id/:id", 200, "{id}")
+    assert dup.get("/first/second").status == 404
+    let tmpl = Client.with_routes()
+    tmpl.route("GET", "/:a/:b", 200, "{a} {b} {unknown}")
+    assert tmpl.get("/{b}/X").body == "{b} X {unknown}"
+    let search = Client.with_routes()
+    search.route("GET", "/search", 200, "found")
+    assert search.get("/search?q=a%20b&page=2#top").status == 200
+    assert search.verify_requested("GET", "/search?q=a+b&page=2").ok
+    assert !search.verify_requested("GET", "/search?q=other&page=2").ok
+    assert get_request("/search?q=a+b").query_param("q") is .Some("a b")
+    assert get_request("/search?q=a+b").url() == "/search?q=a%20b"
+    assert get_request("/x").with_query("q", "a&admin=true").url() == "/x?q=a%26admin%3Dtrue"
+    let r = get_request("/x").with_header("X-A", "1").with_header("x-a", "2")
+    assert r.header("X-A") is .Some("2")
+    assert r.headers.len() == 1
+}
+
+test "r3 json field is top level only and unescapes" {
+    assert expect_json_field("{\"a\":{\"name\":\"evil\"},\"name\":\"good\"}", "name", "good", "j").ok
+    assert !expect_json_field("{\"a\":{\"name\":\"evil\"},\"name\":\"good\"}", "name", "evil", "j").ok
+    assert json_field("[{\"name\":\"evil\"}]", "name") is .None
+    assert expect_json_field("{\"name\":\"a\\\"b\"}", "name", "a\"b", "j").ok
+    assert expect_json_field("{\"name\":\"caf\\u00e9\"}", "name", "café", "j").ok
+    assert json_field("{\"a\":{\"x\":1},\"b\":2}", "a") is .Some("{\"x\":1}")
+    assert json_field("{\"a\":[1,2],\"b\":2}", "b") is .Some("2")
+    assert json_field("{\"a\":}", "a") is .None
+    assert json_field("{\"a\":\"unterminated}", "a") is .None
+    assert json_field("not json", "a") is .None
+}
+
+test "r3 coverage phantom branch empty file and report injection" {
+    let cov = Coverage.new()
+    cov.declare("a.blood", 2)
+    cov.hit("a.blood", 1)
+    cov.branch_at("a.blood", 9999, true)
+    cov.branch_at("a.blood", 0, true)
+    assert cov.branch_percent("a.blood") == 0.0
+    assert !cov.gate_full(0.0, 100.0, 1).ok
+    cov.branch_at("a.blood", 1, true)
+    assert cov.gate_full(0.0, 100.0, 1).ok
+    let empty = Coverage.new()
+    empty.declare("", 1)
+    empty.hit("", 1)
+    assert empty.file_count() == 0
+    let evil = Coverage.new()
+    evil.declare("a.blood\noverall: 100.0%", 10)
+    evil.hit("a.blood\noverall: 100.0%", 1)
+    assert !evil.report().contains("\noverall: 100.0%:")
+    assert evil.report().contains("\\noverall: 100.0%")
+}
+
+test "r3 snapshot malformed cannot launder and pending stays pending" {
+    let junk = Snapshots.parse("junk\n=== a\ngood\n")
+    assert !junk.verify().ok
+    assert junk.serialize().contains("!! malformed snapshot store")
+    let relaundered = Snapshots.parse(junk.serialize())
+    assert !relaundered.verify().ok
+    assert !relaundered.check("a", "good\n").ok
+    assert !junk.set("b", "x\n").ok
+    assert !junk.update("a", "good\n").ok
+    assert !junk.reviewed("a").ok
+    let dup = Snapshots.parse("=== a\ngood\n=== a\ngood\n")
+    assert !dup.verify().ok
+    let s = Snapshots.new()
+    assert !s.check("a", "one\n").ok
+    assert !s.set("a", "one\n").ok
+    assert !s.update("a", "one\n").ok
+    assert !s.check("a", "one\n").ok
+    assert s.reviewed("a").ok
+    assert s.check("a", "one\n").ok
+}
+
+test "r3 corpus seed over max_len fails instead of truncating" {
+    let corpus = Corpus.new()
+    corpus.add_str("0123456789ABCDEF")
+    let f = fuzz_bytes(1, 10, 4, corpus, |d| check_pass())
+    assert !f.ok
+    assert f.message.contains("over max_len=4")
+    let d = differential_bytes(1, 10, 4, corpus, |data| "x", |data| "x")
+    assert !d.ok
+    assert d.message.contains("over max_len=4")
+    let lines = fuzz_lines(1, 10, 4, vec_of("0123456789", "ok\n"), |text| check_pass())
+    assert !lines.ok
+    assert lines.message.contains("over max_len=4")
+    let exact = Corpus.new()
+    exact.add_str("abcd")
+    assert fuzz_bytes(1, 10, 4, exact, |data| expect_lte_i64(data.len().to_i64(), 4, "bounded")).ok
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i > 1000000 { break }
+        buf.push_str("00")
+        i = i + 1
+    }
+    let huge = buf.to_str() ?? ""
+    let hexed = Corpus.new()
+    let verdict = hexed.add_hex(huge)
+    assert !verdict.ok
+    assert verdict.message.contains("MAX_GENERATED")
+    assert hexed.len() == 0
+    assert !fuzz_segments(1, 1, vec_of(huge, huge), |s| check_pass()).ok
+    assert !differential_str_corpus(vec_of(huge, huge), |s| "x", |s| "x").ok
+}
+
+test "r3 filter is unicode substring and case sensitive rng seed zero" {
+    let s = Suite.new("filter")
+    s.only("café")
+    s.case("café math", || check_pass())
+    s.case("math", || check_pass())
+    assert s.ok()
+    assert s.filtered_count() == 1
+    let upper = Suite.new("upper")
+    upper.only("MATH")
+    upper.case("math", || check_pass())
+    assert !upper.ok()
+    assert upper.passed_count() == 0
+    let a = Rng.new(0)
+    let b = Rng.new(0)
+    let a1 = a.next_u64()
+    let a2 = a.next_u64()
+    assert a1 == b.next_u64()
+    assert a2 == b.next_u64()
+    assert a1 != a2
+}
+
+test "audit: mutate_segments survives non-ascii segments" {
+    // Op 6 replaces one character; with a multi-byte segment the
+    // old pos+1 slice panicked inside the character. Sweep seeds
+    // so every op and position is exercised.
+    let seed: u64 = 0
+    loop {
+        if seed >= 400 { break }
+        let rng = Rng.new(seed)
+        let out = mutate_segments(mut rng, "café.😀x.naïve")
+        assert out.len() > 0
+        seed = seed + 1
+    }
+    let rng2 = Rng.new(3)
+    let out2 = mutate_segments(mut rng2, "é")
+    assert out2.len() > 0
 }

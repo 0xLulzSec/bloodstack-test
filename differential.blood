@@ -9,12 +9,27 @@ namespace bloodstack_test
 // algorithm, proves nothing. Counterexamples carry the input plus
 // both outputs, escaped/hex-encoded for exact replay.
 //
-// Anti-vacuum: zero cases and empty input lists fail.
+// Anti-vacuum: zero cases, empty input lists, reversed ranges and
+// corpus seeds over max_len fail.
+
+fn str_inputs_bound(inputs: Vec<str>) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= inputs.len() { break }
+        if inputs[i].len() > MAX_GENERATED {
+            return check_fail("differential input ${i} is ${inputs[i].len()} bytes, over MAX_GENERATED=${MAX_GENERATED}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
 
 pub fn differential_str_corpus(inputs: Vec<str>, oracle: (str) -> str, subject: (str) -> str) -> Check {
     if inputs.is_empty() {
         return check_fail("differential vacuous: no inputs supplied")
     }
+    let bound = str_inputs_bound(inputs)
+    if !bound.ok { return bound }
     let i: u64 = 0
     loop {
         if i >= inputs.len() { break }
@@ -35,6 +50,8 @@ pub fn differential_verdict_corpus(inputs: Vec<str>, oracle: (str) -> bool, subj
     if inputs.is_empty() {
         return check_fail("differential vacuous: no inputs supplied")
     }
+    let bound = str_inputs_bound(inputs)
+    if !bound.ok { return bound }
     let i: u64 = 0
     loop {
         if i >= inputs.len() { break }
@@ -51,6 +68,14 @@ pub fn differential_verdict_corpus(inputs: Vec<str>, oracle: (str) -> bool, subj
 pub fn differential_bytes_corpus(inputs: Vec<Vec<u8>>, oracle: (Vec<u8>) -> str, subject: (Vec<u8>) -> str) -> Check {
     if inputs.is_empty() {
         return check_fail("differential vacuous: no inputs supplied")
+    }
+    let bi: u64 = 0
+    loop {
+        if bi >= inputs.len() { break }
+        if inputs[bi].len() > MAX_GENERATED {
+            return check_fail("differential input ${bi} is ${inputs[bi].len()} bytes, over MAX_GENERATED=${MAX_GENERATED}")
+        }
+        bi = bi + 1
     }
     let i: u64 = 0
     loop {
@@ -72,12 +97,20 @@ pub fn differential_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, o
     if cases == 0 {
         return check_fail("differential vacuous (seed ${seed}): cases=0 proves nothing")
     }
+    if cases > MAX_CASES {
+        return check_fail("differential cases=${cases} exceeds MAX_CASES=${MAX_CASES} (seed ${seed}); split the campaign across seeds instead of hanging the suite")
+    }
+    if max_len > MAX_GENERATED {
+        return check_fail("differential max_len=${max_len} exceeds MAX_GENERATED=${MAX_GENERATED} (seed ${seed})")
+    }
     if corpus.is_empty() {
         return check_fail("differential vacuous (seed ${seed}): empty corpus")
     }
     if max_len == 0 {
         return check_fail("differential vacuous (seed ${seed}): max_len=0")
     }
+    let bound = corpus_seed_bound(corpus, max_len, seed)
+    if !bound.ok { return bound }
     let s: u64 = 0
     loop {
         if s >= corpus.len() { break }
@@ -96,8 +129,8 @@ pub fn differential_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, o
         let input = mutate_bytes(mut rng, base, max_len)
         let verdict = differential_one_bytes(input, oracle, subject)
         if !verdict.ok {
-            let shrunk = shrink_bytes(input, |data| {
-                if oracle(data) == subject(data) { check_pass() } else { check_fail("diverges") }
+            let shrunk = shrink_bytes(input, | data | {
+                    if oracle(data) == subject(data) { check_pass() } else { check_fail("diverges") }
             })
             return check_fail("differential failed (seed ${seed}, case ${i}): counterexample hex:${bytes_hex(shrunk)} oracle \"${escape_str(oracle(shrunk))}\" != subject \"${escape_str(subject(shrunk))}\" (generated hex:${bytes_hex(input)})")
         }
@@ -120,14 +153,20 @@ pub fn differential_i64(seed: u64, cases: u64, lo: i64, hi: i64, oracle: (i64) -
     if cases == 0 {
         return check_fail("differential vacuous (seed ${seed}): cases=0 proves nothing")
     }
+    if lo > hi {
+        return check_fail("differential vacuous (seed ${seed}): empty range [${lo}, ${hi}] generates only ${lo}")
+    }
+    if cases > MAX_CASES {
+        return check_fail("differential cases=${cases} exceeds MAX_CASES=${MAX_CASES} (seed ${seed}); split the campaign across seeds instead of hanging the suite")
+    }
     let rng = Rng.new(seed)
     let i: u64 = 0
     loop {
         if i >= cases { break }
         let value = rng.i64_in(lo, hi)
         if oracle(value) != subject(value) {
-            let shrunk = shrink_i64(lo, value, |n| {
-                if oracle(n) == subject(n) { check_pass() } else { check_fail("diverges") }
+            let shrunk = shrink_i64(lo, value, | n | {
+                    if oracle(n) == subject(n) { check_pass() } else { check_fail("diverges") }
             })
             return check_fail("differential failed (seed ${seed}, case ${i}): counterexample ${shrunk} oracle ${oracle(shrunk)} != subject ${subject(shrunk)} (generated ${value})")
         }

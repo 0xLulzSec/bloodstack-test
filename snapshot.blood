@@ -4,21 +4,35 @@ namespace bloodstack_test
 //
 // A Snapshots store maps names to expected text. check() compares fresh
 // output against the stored text and, on a mismatch, returns a line diff
-// in the failure message. New names are recorded and reported as a
-// failure unless accept_new is on, so a first run never silently blesses
-// output nobody reviewed. serialize()/parse() round-trip the store as
-// one plain-text document a project can keep under version control.
+// in the failure message. New names are recorded as PENDING and every
+// check() of a pending name fails -- including a retry in the same run
+// -- until reviewed(name) is called or the store is serialized,
+// reviewed as a document, and parsed back in a later run. update() is
+// the deliberate refresh path and likewise leaves the name pending and
+// returns a failure when it changed anything, so refreshed output is
+// never blessed silently. accept_new() opts out of pending for
+// first recordings only; update() still pends. A malformed store
+// serializes as a malformed document, so parse(serialize(x))
+// cannot launder its problems away.
+// serialize()/parse() round-trip the store as one plain-text document a
+// project can keep under version control; body lines that look like
+// headers are escaped, names are validated, and a document with
+// duplicate names or junk outside entries fails every check().
 
 pub struct Snapshots {
-    entries: Map<str, str>
-    pub recorded: Vec<str>
-    accept_new: bool
+    priv entries: Map<str, str>
+    priv recorded: Vec<str>
+    priv pending: Vec<str>
+    priv problems: Vec<str>
+    priv accept_new: bool
 }
 
 pub fn Snapshots.new() -> Snapshots {
     Snapshots {
         entries: Map.new<str, str>(),
         recorded: Vec.new<str>(),
+        pending: Vec.new<str>(),
+        problems: Vec.new<str>(),
         accept_new: false,
     }
 }
@@ -27,8 +41,92 @@ pub fn Snapshots.accept_new(mut s: Snapshots) {
     s.accept_new = true
 }
 
-pub fn Snapshots.set(mut s: Snapshots, name: str, value: str) {
-    s.entries.insert(name.clone(), normalize_snapshot(value))
+// Turn accept_new back off: later first-recordings are pending again.
+// (accept_new used to be a one-way sticky switch that leaked into
+// every later check sharing the store.)
+pub fn Snapshots.require_review(mut s: Snapshots) {
+    s.accept_new = false
+}
+
+// Names recorded or updated in this session, in order (a copy).
+pub fn Snapshots.recorded_names(s: Snapshots) -> Vec<str> { s.recorded.clone() }
+
+// Names still awaiting review in this session (a copy).
+pub fn Snapshots.pending_names(s: Snapshots) -> Vec<str> { s.pending.clone() }
+
+// Mark one pending name as reviewed, so check() may pass on it.
+pub fn Snapshots.reviewed(mut s: Snapshots, name: str) -> Check {
+    if !s.problems.is_empty() {
+        return check_fail("snapshot store is malformed: ${std.text.join(s.problems, "; ")}")
+    }
+    let kept = Vec.new<str>()
+    let found = false
+    let i: u64 = 0
+    loop {
+        if i >= s.pending.len() { break }
+        if s.pending[i] == name {
+            found = true
+        } else {
+            kept.push(s.pending[i].clone())
+        }
+        i = i + 1
+    }
+    if !found {
+        return check_fail("snapshot \"${name}\" is not pending review")
+    }
+    s.pending = kept
+    check_pass()
+}
+
+fn valid_snapshot_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if name != name.trim() { return false }
+    if name.contains("\n") || name.contains("\r") { return false }
+    true
+}
+
+fn invalid_name_check(name: str) -> Check {
+    check_fail("snapshot name \"${escape_str(name)}\" is invalid (empty, padded, or containing a newline would not round-trip)")
+}
+
+fn Snapshots.is_pending(s: Snapshots, name: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.pending.len() { break }
+        if s.pending[i] == name { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn Snapshots.mark_pending(mut s: Snapshots, name: str) {
+    if !s.is_pending(name) { s.pending.push(name.clone()) }
+    s.recorded.push(name.clone())
+}
+
+// Seed a reviewed expected value directly (e.g. in code). Seeding a
+// name that already holds a different value fails and keeps the
+// first value; use update() for the deliberate refresh path.
+pub fn Snapshots.set(mut s: Snapshots, name: str, value: str) -> Check {
+    if !valid_snapshot_name(name) { return invalid_name_check(name) }
+    if !s.problems.is_empty() {
+        return check_fail("snapshot store is malformed: ${std.text.join(s.problems, "; ")}")
+    }
+    let normalized = normalize_snapshot(value)
+    let existing = s.entries.lookup(name)
+    if existing is .Some(old) {
+        if old == normalized {
+            // Identical, but still unreviewed: a green Check here
+            // must not bless a pending snapshot by the back door.
+            if s.is_pending(name) {
+                return check_fail("snapshot \"${name}\" is pending review (call reviewed() after inspecting it)")
+            }
+            return check_pass()
+        }
+        return check_fail("snapshot \"${name}\" already set to a different value (overwrite refused; use update())")
+    }
+    s.entries.insert(name.clone(), normalized)
+    check_pass()
 }
 
 pub fn Snapshots.get(s: Snapshots, name: str) -> Option<str> {
@@ -51,17 +149,28 @@ pub fn Snapshots.names(s: Snapshots) -> Vec<str> {
 }
 
 pub fn Snapshots.check(mut s: Snapshots, name: str, actual: str) -> Check {
+    if !valid_snapshot_name(name) { return invalid_name_check(name) }
+    if !s.problems.is_empty() {
+        return check_fail("snapshot store is malformed: ${std.text.join(s.problems, "; ")}")
+    }
     let normalized = normalize_snapshot(actual)
     let expected = s.entries.lookup(name)
     if expected is .None {
         s.entries.insert(name.clone(), normalized)
-        s.recorded.push(name.clone())
         if s.accept_new {
+            s.recorded.push(name.clone())
             return check_pass()
         }
+        s.mark_pending(name)
         return check_fail("snapshot \"${name}\" recorded for the first time; review it, then keep it")
     }
     let want = expected ?? ""
+    if s.is_pending(name) {
+        if want == normalized {
+            return check_fail("snapshot \"${name}\" is pending review (recorded or updated this run; call reviewed() after inspecting it, or serialize and re-parse next run)")
+        }
+        return check_fail("snapshot \"${name}\" is pending review and differs:\n${diff_lines(want, normalized)}")
+    }
     if want == normalized {
         check_pass()
     } else {
@@ -69,10 +178,33 @@ pub fn Snapshots.check(mut s: Snapshots, name: str, actual: str) -> Check {
     }
 }
 
-// Replace a stored snapshot with fresh output (the deliberate update path).
-pub fn Snapshots.update(mut s: Snapshots, name: str, actual: str) {
-    s.entries.insert(name.clone(), normalize_snapshot(actual))
-    s.recorded.push(name.clone())
+// Replace a stored snapshot with fresh output (the deliberate update
+// path). Returns a failure carrying the diff when anything changed,
+// and leaves the name pending, so an update run is red until a human
+// reviews the new text and calls reviewed() (or commits the
+// serialized document for the next run). Updating to the identical
+// text passes and does not pend.
+pub fn Snapshots.update(mut s: Snapshots, name: str, actual: str) -> Check {
+    if !valid_snapshot_name(name) { return invalid_name_check(name) }
+    if !s.problems.is_empty() {
+        return check_fail("snapshot store is malformed: ${std.text.join(s.problems, "; ")}")
+    }
+    let normalized = normalize_snapshot(actual)
+    let existing = s.entries.lookup(name)
+    if existing is .Some(old) {
+        if old == normalized {
+            if s.is_pending(name) {
+                return check_fail("snapshot \"${name}\" is pending review (call reviewed() after inspecting it)")
+            }
+            return check_pass()
+        }
+        s.entries.insert(name.clone(), normalized.clone())
+        s.mark_pending(name)
+        return check_fail("snapshot \"${name}\" updated; review the change:\n${diff_lines(old, normalized)}")
+    }
+    s.entries.insert(name.clone(), normalized)
+    s.mark_pending(name)
+    check_fail("snapshot \"${name}\" recorded for the first time; review it, then keep it")
 }
 
 // Line endings become \n, trailing spaces drop, and the text ends with
@@ -183,19 +315,71 @@ pub fn diff_lines(expected: str, actual: str) -> str {
 //   <snapshot text>
 //   === next
 //   <snapshot text>
+//
+// Body lines starting with "===" (or already escaped as "\===") are
+// written with one extra leading backslash and unescaped on parse,
+// so snapshot text can never forge a new entry in the document.
+fn header_like(line: str) -> bool {
+    // "===", "\\===", "\\\\===", ... : backslashes then a header marker.
+    let i: u64 = 0
+    loop {
+        if i >= line.len() { break }
+        if line.byte(i) != 92 { break }
+        i = i + 1
+    }
+    line.len() >= i + 3 && line[i..i + 3] == "==="
+}
+
+fn escape_snapshot_line(line: str) -> str {
+    if header_like(line) {
+        "\\${line}"
+    } else {
+        line.clone()
+    }
+}
+
+fn unescape_snapshot_line(line: str) -> str {
+    if line.starts_with("\\") && header_like(line) {
+        line[1..line.len()].clone()
+    } else {
+        line.clone()
+    }
+}
+
 pub fn Snapshots.serialize(s: Snapshots) -> str {
     let buf = std.bytes.Bytes.new()
+    if !s.problems.is_empty() {
+        // A malformed store serializes as a malformed document:
+        // parse(serialize(x)) must not launder junk/duplicate
+        // problems into a clean store that passes check().
+        buf.push_str("!! malformed snapshot store: ${one_line(std.text.join(s.problems, "; "))}\n")
+    }
     let names = s.names()
     let i: u64 = 0
     loop {
         if i >= names.len() { break }
         buf.push_str("=== ${names[i]}\n")
-        buf.push_str(s.entries.lookup(names[i]) ?? "")
+        let body = s.entries.lookup(names[i]) ?? ""
+        let lines = body.split("\n")
+        let j: u64 = 0
+        loop {
+            if j >= lines.len() { break }
+            // split() of a trailing newline yields a final empty
+            // piece; the newline itself is the line terminator.
+            if !(j == lines.len() - 1 && lines[j].is_empty()) {
+                buf.push_str("${escape_snapshot_line(lines[j])}\n")
+            }
+            j = j + 1
+        }
         i = i + 1
     }
     buf.to_str() ?? ""
 }
 
+// Parse a serialized document. Malformed input is never silently
+// repaired: junk before the first header, an empty/invalid name, or
+// a duplicate name (first entry wins) is recorded as a problem and
+// every check() on the store fails until the document is fixed.
 pub fn Snapshots.parse(text: str) -> Snapshots {
     let s = Snapshots.new()
     let lines = text.replace("\r\n", "\n").split("\n")
@@ -205,19 +389,47 @@ pub fn Snapshots.parse(text: str) -> Snapshots {
     loop {
         if i >= lines.len() { break }
         let line = lines[i]
-        if line.starts_with("=== ") {
+        if line.starts_with("=== ") || line == "===" {
             if !current.is_empty() {
-                s.set(current, std.text.join(body, "\n"))
+                flush_parsed_entry(mut s, current, body)
             }
-            current = line[4..line.len()].trim()
+            let name = if line == "===" { "".clone() } else { line[4..line.len()].clone() }
+            if !valid_snapshot_name(name) {
+                s.problems.push("invalid snapshot name \"${escape_str(name)}\" on line ${i + 1}")
+                current = "".clone()
+            } else {
+                current = name
+            }
             body = Vec.new<str>()
         } else if !current.is_empty() {
-            body.push(line.clone())
+            body.push(unescape_snapshot_line(line))
+        } else if !line.is_empty() {
+            s.problems.push("content outside any snapshot entry on line ${i + 1}: \"${escape_str(line)}\"")
         }
         i = i + 1
     }
     if !current.is_empty() {
-        s.set(current, std.text.join(body, "\n"))
+        flush_parsed_entry(mut s, current, body)
     }
     s
+}
+
+fn flush_parsed_entry(mut s: Snapshots, name: str, body: Vec<str>) {
+    // A duplicate name is a problem even when both entries agree:
+    // set() alone would pass the identical second entry silently.
+    if s.entries.contains(name) {
+        s.problems.push("duplicate snapshot \"${name}\" in document")
+        return
+    }
+    let verdict = s.set(name, std.text.join(body, "\n"))
+    if !verdict.ok { s.problems.push(verdict.message.clone()) }
+}
+
+// The parse problems recorded for this store, as one Check.
+pub fn Snapshots.verify(s: Snapshots) -> Check {
+    if s.problems.is_empty() {
+        check_pass()
+    } else {
+        check_fail("snapshot store is malformed: ${std.text.join(s.problems, "; ")}")
+    }
 }

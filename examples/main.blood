@@ -21,7 +21,7 @@ fn fresh_cart() -> Vec<str> {
     items
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let suite = Suite.new("example")
 
     suite.group("assertions")
@@ -44,7 +44,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let snaps = Snapshots.new()
     snaps.set("greeting", "hello, ana\n")
     suite.case("snapshot", || snaps.check("greeting", greet("ana")))
-    suite.case("addition commutes", || for_all_pair_i64(42, 200, -1000, 1000, |a, b| expect_eq_i64(a + b, b + a, "a + b")))
+    suite.case("addition commutes", || for_all_pair_i64(42, 200, -1000, 1000, | a, b | expect_eq_i64(a + b, b + a, "a + b")))
     suite.end_group()
 
     suite.group("http")
@@ -63,6 +63,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     coverage.branch("app.blood", true)
     coverage.branch("app.blood", false)
     std.sys.Stdio.write_out(coverage.report())?
+    // The example is a gate, not a demo that always exits 0: a
+    // failing or vacuous suite exits nonzero.
+    suite.exit_code().to_u8()
 }
 
 fn vec_str2(a: str, b: str) -> Vec<str> {

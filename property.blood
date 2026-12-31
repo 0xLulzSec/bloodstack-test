@@ -11,15 +11,33 @@ namespace bloodstack_test
 // fails, even for non-monotonic properties, because shrinking only
 // ever moves to a value that was observed failing.
 //
-// Anti-vacuum: cases == 0 is a failure, never a pass. Generated
+// Anti-vacuum: cases == 0, an empty (reversed) range, and a zero
+// max_len/max_count are failures, never passes. Generated
 // lengths/counts are capped at MAX_GENERATED so a hostile or mistaken
 // bound cannot allocate without limit.
 
 pub struct Rng {
-    state: u64
+    priv state: u64
 }
 
 pub const MAX_GENERATED: u64 = 1000000
+
+// Hard bound on generated-case counts for every runner in this
+// package (property, fuzz, differential). Above it the runner
+// fails immediately instead of hanging until a CI timeout kills
+// the whole suite and masks which test was at fault. Split a
+// larger campaign across seeds/runs.
+pub const MAX_CASES: u64 = 1000000
+
+pub fn cases_bound(seed: u64, cases: u64) -> Check {
+    if cases == 0 {
+        return check_fail("vacuous (seed ${seed}): cases=0 proves nothing")
+    }
+    if cases > MAX_CASES {
+        return check_fail("cases=${cases} exceeds MAX_CASES=${MAX_CASES} (seed ${seed}); split the campaign across seeds instead of hanging the suite")
+    }
+    check_pass()
+}
 
 pub fn Rng.new(seed: u64) -> Rng {
     Rng { state: seed }
@@ -235,14 +253,25 @@ pub fn vec_i64_str(values: Vec<i64>) -> str {
     "[${std.text.join(parts, ", ")}]"
 }
 
-fn vacuous_cases(seed: u64) -> Check {
-    check_fail("property vacuous (seed ${seed}): cases=0 proves nothing")
+fn vacuous_cases(seed: u64, cases: u64) -> Check {
+    let bound = cases_bound(seed, cases)
+    if bound.ok {
+        check_pass()
+    } else if cases == 0 {
+        check_fail("property vacuous (seed ${seed}): cases=0 proves nothing")
+    } else {
+        bound
+    }
 }
 
 // ---------- property runners ----------
 
 pub fn for_all_i64(seed: u64, cases: u64, lo: i64, hi: i64, property: (i64) -> Check) -> Check {
-    if cases == 0 { return vacuous_cases(seed) }
+    let bound = vacuous_cases(seed, cases)
+    if !bound.ok { return bound }
+    if lo > hi {
+        return check_fail("property vacuous (seed ${seed}): empty range [${lo}, ${hi}] generates only ${lo}")
+    }
     let rng = Rng.new(seed)
     let i: u64 = 0
     loop {
@@ -259,14 +288,22 @@ pub fn for_all_i64(seed: u64, cases: u64, lo: i64, hi: i64, property: (i64) -> C
 }
 
 // Bisect between a passing floor and a failing value. The returned
-// value was observed failing; monotonicity is not assumed.
-fn shrink_i64(lo: i64, value: i64, property: (i64) -> Check) -> i64 {
+// value was observed failing; monotonicity is not assumed. The
+// midpoint is computed in sign-flipped u64 space (raw to_u64 is
+// not order-preserving across the sign boundary): at full i64
+// width (lo = i64::MIN, value near i64::MAX) `failing - passing`
+// and `passing + diff / 2` overflow i64 and trap, killing the
+// suite instead of reporting the counterexample.
+fn ordered_key(value: i64) -> u64 { value.to_u64() ^ 9223372036854775808 }
+
+fn shrink_between(lo: i64, value: i64, property: (i64) -> Check) -> i64 {
     if !property(lo).ok { return lo }
     let passing = lo
     let failing = value
     loop {
-        if failing - passing <= 1 { break }
-        let mid = passing + (failing - passing) / 2
+        let diff = ordered_key(failing) - ordered_key(passing)
+        if diff <= 1 { break }
+        let mid = ((ordered_key(passing) + diff / 2) ^ 9223372036854775808).to_i64()
         if property(mid).ok {
             passing = mid
         } else {
@@ -276,8 +313,16 @@ fn shrink_i64(lo: i64, value: i64, property: (i64) -> Check) -> i64 {
     failing
 }
 
+fn shrink_i64(lo: i64, value: i64, property: (i64) -> Check) -> i64 {
+    shrink_between(lo, value, property)
+}
+
 pub fn for_all_pair_i64(seed: u64, cases: u64, lo: i64, hi: i64, property: (i64, i64) -> Check) -> Check {
-    if cases == 0 { return vacuous_cases(seed) }
+    let bound = vacuous_cases(seed, cases)
+    if !bound.ok { return bound }
+    if lo > hi {
+        return check_fail("property vacuous (seed ${seed}): empty range [${lo}, ${hi}] generates only (${lo}, ${lo})")
+    }
     let rng = Rng.new(seed)
     let i: u64 = 0
     loop {
@@ -296,41 +341,21 @@ pub fn for_all_pair_i64(seed: u64, cases: u64, lo: i64, hi: i64, property: (i64,
 }
 
 fn shrink_pair_first(lo: i64, a: i64, b: i64, property: (i64, i64) -> Check) -> i64 {
-    if !property(lo, b).ok { return lo }
-    let passing = lo
-    let failing = a
-    loop {
-        if failing - passing <= 1 { break }
-        let mid = passing + (failing - passing) / 2
-        if property(mid, b).ok {
-            passing = mid
-        } else {
-            failing = mid
-        }
-    }
-    failing
+    shrink_between(lo, a, |x| property(x, b))
 }
 
 fn shrink_pair_second(lo: i64, a: i64, b: i64, property: (i64, i64) -> Check) -> i64 {
-    if !property(a, lo).ok { return lo }
-    let passing = lo
-    let failing = b
-    loop {
-        if failing - passing <= 1 { break }
-        let mid = passing + (failing - passing) / 2
-        if property(a, mid).ok {
-            passing = mid
-        } else {
-            failing = mid
-        }
-    }
-    failing
+    shrink_between(lo, b, |y| property(a, y))
 }
 
 pub fn for_all_str(seed: u64, cases: u64, alphabet: str, max_len: u64, property: (str) -> Check) -> Check {
-    if cases == 0 { return vacuous_cases(seed) }
+    let bound = vacuous_cases(seed, cases)
+    if !bound.ok { return bound }
     if alphabet.is_empty() {
         return check_fail("property vacuous (seed ${seed}): empty alphabet generates only \"\"")
+    }
+    if max_len == 0 {
+        return check_fail("property vacuous (seed ${seed}): max_len=0 generates only \"\"")
     }
     let rng = Rng.new(seed)
     let i: u64 = 0
@@ -391,7 +416,14 @@ fn try_delete_chunks_str(value: str, chunk: u64, property: (str) -> Check) -> st
 }
 
 pub fn for_all_vec_i64(seed: u64, cases: u64, max_count: u64, lo: i64, hi: i64, property: (Vec<i64>) -> Check) -> Check {
-    if cases == 0 { return vacuous_cases(seed) }
+    let bound = vacuous_cases(seed, cases)
+    if !bound.ok { return bound }
+    if max_count == 0 {
+        return check_fail("property vacuous (seed ${seed}): max_count=0 generates only []")
+    }
+    if lo > hi {
+        return check_fail("property vacuous (seed ${seed}): empty range [${lo}, ${hi}] generates only ${lo}")
+    }
     let rng = Rng.new(seed)
     let i: u64 = 0
     loop {
@@ -430,7 +462,9 @@ fn shrink_vec_i64(value: Vec<i64>, lo: i64, property: (Vec<i64>) -> Check) -> Ve
         loop {
             if current[idx] <= lo { break }
             let candidate = current.clone()
-            candidate[idx] = lo + (current[idx] - lo) / 2
+            // Sign-flipped u64 midpoint: current - lo overflows at
+            // full i64 width.
+            candidate[idx] = ((ordered_key(lo) + (ordered_key(current[idx]) - ordered_key(lo)) / 2) ^ 9223372036854775808).to_i64()
             if candidate[idx] == current[idx] { break }
             if property(candidate).ok { break }
             current = candidate
@@ -441,7 +475,11 @@ fn shrink_vec_i64(value: Vec<i64>, lo: i64, property: (Vec<i64>) -> Check) -> Ve
 }
 
 pub fn for_all_bytes(seed: u64, cases: u64, max_len: u64, property: (Vec<u8>) -> Check) -> Check {
-    if cases == 0 { return vacuous_cases(seed) }
+    let bound = vacuous_cases(seed, cases)
+    if !bound.ok { return bound }
+    if max_len == 0 {
+        return check_fail("property vacuous (seed ${seed}): max_len=0 generates only empty bytes")
+    }
     let rng = Rng.new(seed)
     let i: u64 = 0
     loop {

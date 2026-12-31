@@ -1,8 +1,10 @@
 # Example
 
-The package root `main.blood` is a runnable tour: a grouped suite over
+`main.blood` here is a runnable tour: a grouped suite over
 assertions, a spy, a resetting fixture, a snapshot, a seeded property,
-an HTTP handler client, and a coverage summary.
+an HTTP handler client, and a coverage summary (a model fed
+by hand in the example, not a measurement). The program exits with
+the suite exit code: a failing or vacuous suite exits nonzero.
 
 ```bash
 cd examples && blood run

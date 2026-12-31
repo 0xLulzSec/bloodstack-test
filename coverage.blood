@@ -21,18 +21,18 @@ namespace bloodstack_test
 //   run with itself is idempotent for branches as well as lines.
 
 pub struct FileCoverage {
-    pub file: str
-    pub total_lines: u64
-    pub branches_total: u64
-    pub branches_taken: u64
-    hit_lines: Vec<u64>
-    branch_keys: Vec<str>
-    branch_seq: u64
+    priv file: str
+    priv total_lines: u64
+    priv branches_total: u64
+    priv branches_taken: u64
+    priv hit_lines: Vec<u64>
+    priv branch_keys: Vec<str>
+    priv branch_seq: u64
 }
 
 pub struct Coverage {
-    files: Map<str, FileCoverage>
-    order: Vec<str>
+    priv files: Map<str, FileCoverage>
+    priv order: Vec<str>
 }
 
 pub fn Coverage.new() -> Coverage {
@@ -62,9 +62,19 @@ fn max_hit_line(entry: FileCoverage) -> u64 {
     best
 }
 
+// Declared totals are capped so uncovered()/report() stay bounded:
+// a hostile or mistaken total (e.g. 10^12) must not turn a report
+// into an unbounded allocation. Real files are far below this.
+pub const MAX_COVERAGE_LINES: u64 = 1000000
+
 // Register a file. Re-declaring may only grow the total, and never
-// below the highest line already hit.
+// below the highest line already hit. Totals above
+// MAX_COVERAGE_LINES are clamped to it.
 pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
+    // An unnamed file is not a file: it must not satisfy
+    // gate_full's minimum-file count.
+    if file.trim().is_empty() { return }
+    let total_lines = if total_lines > MAX_COVERAGE_LINES { MAX_COVERAGE_LINES } else { total_lines }
     if c.files.contains(file) {
         let entry = c.files.lookup(file) ?? empty_file(file)
         let floor = max_hit_line(entry)
@@ -75,13 +85,13 @@ pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
     }
     c.order.push(file.clone())
     c.files.insert(file.clone(), FileCoverage {
-        file: file.clone(),
-        total_lines: total_lines,
-        branches_total: 0,
-        branches_taken: 0,
-        hit_lines: Vec.new<u64>(),
-        branch_keys: Vec.new<str>(),
-        branch_seq: 0,
+            file: file.clone(),
+            total_lines: total_lines,
+            branches_total: 0,
+            branches_taken: 0,
+            hit_lines: Vec.new<u64>(),
+            branch_keys: Vec.new<str>(),
+            branch_seq: 0,
     })
 }
 
@@ -103,17 +113,22 @@ pub fn Coverage.hit(mut c: Coverage, file: str, line: u64) {
 }
 
 pub fn Coverage.hit_range(mut c: Coverage, file: str, first: u64, last: u64) {
-    let line = first
+    // Bounded by the declared total: hit_range(f, 1, u64::MAX) must
+    // not loop forever recording hits hit() would ignore anyway.
+    let total = c.lines_total(file)
+    let end = if last > total { total } else { last }
+    let line = if first == 0 { 1 } else { first }
     loop {
-        if line > last { break }
+        if line > end { break }
         c.hit(file, line)
         line = line + 1
-        if line == 0 { break }
     }
 }
 
 fn Coverage.record_branch_key(mut c: Coverage, file: str, key: str, taken: bool) {
-    if !c.files.contains(file) { c.declare(file, 0) }
+    // Undeclared files record nothing (like hit()): a branch-only
+    // phantom file must not inflate gate_full's file count.
+    if !c.files.contains(file) { return }
     let entry = c.files.lookup(file) ?? empty_file(file)
     let i: u64 = 0
     loop {
@@ -130,6 +145,10 @@ fn Coverage.record_branch_key(mut c: Coverage, file: str, key: str, taken: bool)
 // Record one identified branch outcome. The same (file, line,
 // direction) recorded twice counts once, so merge(x, x) == x.
 pub fn Coverage.branch_at(mut c: Coverage, file: str, line: u64, taken: bool) {
+    // Like hit(): line 0 and lines past the declared total record
+    // nothing, so a phantom branch cannot satisfy gate_full's
+    // branch minimum for a file that has no such line.
+    if line == 0 || line > c.lines_total(file) { return }
     c.record_branch_key(file, "at:${line}:${taken}", taken)
 }
 
@@ -139,7 +158,7 @@ pub fn Coverage.branch_at(mut c: Coverage, file: str, line: u64, taken: bool) {
 // branch() produce the same sequence keys and will under-count when
 // merged, which is exactly the ambiguity branch_at removes.
 pub fn Coverage.branch(mut c: Coverage, file: str, taken: bool) {
-    if !c.files.contains(file) { c.declare(file, 0) }
+    if !c.files.contains(file) { return }
     let entry = c.files.lookup(file) ?? empty_file(file)
     let seq = entry.branch_seq
     entry.branch_seq = seq + 1
@@ -291,8 +310,14 @@ pub fn Coverage.duplicate(c: Coverage) -> Coverage {
 // Build gate: overall line coverage at or above `minimum` percent.
 // An empty model fails at any minimum, including 0.
 pub fn Coverage.gate(c: Coverage, minimum: f64) -> Check {
+    if !(minimum >= 0.0) || minimum > 100.0 {
+        return check_fail("coverage gate: minimum ${minimum}% is not a percent in [0, 100]")
+    }
     if c.total_lines() == 0 {
         return check_fail("coverage gate: no declared lines (vacuous model proves nothing)")
+    }
+    if c.total_hit() == 0 {
+        return check_fail("coverage gate: no lines hit (0.0% measured coverage proves nothing, even at a 0% minimum)")
     }
     let actual = c.overall_percent()
     if actual >= minimum {
@@ -311,6 +336,19 @@ pub fn Coverage.gate_full(c: Coverage, minimum_lines: f64, minimum_branches: f64
     }
     let lines = c.gate(minimum_lines)
     if !lines.ok { return lines }
+    if !(minimum_branches >= 0.0) || minimum_branches > 100.0 {
+        return check_fail("coverage gate: branch minimum ${minimum_branches}% is not a percent in [0, 100]")
+    }
+    let branch_total: u64 = 0
+    let bi: u64 = 0
+    loop {
+        if bi >= c.order.len() { break }
+        branch_total = branch_total + branch_total_of(c, c.order[bi])
+        bi = bi + 1
+    }
+    if branch_total == 0 {
+        return check_fail("coverage gate: no branches recorded (branch coverage unmeasured proves nothing)")
+    }
     let actual = c.overall_branch_percent()
     if actual >= minimum_branches {
         check_pass()
@@ -321,6 +359,7 @@ pub fn Coverage.gate_full(c: Coverage, minimum_lines: f64, minimum_branches: f64
 
 // One decimal, clamped to [0.0, 100.0].
 pub fn format_percent(value: f64) -> str {
+    if value != value { return "0.0".clone() }
     let clamped = if value < 0.0 {
         0.0
     } else if value > 100.0 {
@@ -341,7 +380,7 @@ pub fn Coverage.report(c: Coverage) -> str {
     loop {
         if i >= names.len() { break }
         let file = names[i]
-        buf.push_str("${file}: ${format_percent(c.percent(file))}% lines (${c.lines_hit(file)}/${c.lines_total(file)}), ${format_percent(c.branch_percent(file))}% branches\n")
+        buf.push_str("${one_line(file)}: ${format_percent(c.percent(file))}% lines (${c.lines_hit(file)}/${c.lines_total(file)}), ${format_percent(c.branch_percent(file))}% branches\n")
         let uncovered = c.uncovered(file)
         if !uncovered.is_empty() {
             buf.push_str("  uncovered: ${join_u64(uncovered, ", ")}\n")

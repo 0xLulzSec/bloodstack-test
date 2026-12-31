@@ -2,9 +2,11 @@
 
 A testing framework in **pure Blood Lang**: assertions that return
 values, suites with groups and filters, fixtures, mocks and spies,
-snapshot testing, seeded property-based checks, an HTTP test client
-model, and a coverage recording and reporting model. No FFI, no
-dependencies: one Blood package, one binary.
+snapshot testing, seeded property-based checks, a deterministic
+fuzz + differential harness, an HTTP test client model, and a
+coverage recording and reporting model. No FFI, no dependencies:
+a library package (no `entry`, `caps: []`) plus a runnable tour in
+the `examples/` workspace member.
 
 Every assertion returns a `Check` instead of aborting, so checks
 compose with `.and(...)`, `all_of` and `any_of`, and a `Suite` case is
@@ -13,11 +15,28 @@ the expected value and the actual value.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-test@v0.1.0 --name bloodstack_test
+No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_test", source: .Path { path: "../bloodstack-test" }, caps: [] }
 ```
 
-Or vendor the package and add it as a path dependency in `package.blood`.
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-test` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-test"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-test/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
 
 ## Quick start
 
@@ -44,9 +63,26 @@ skip checkout: waiting on payment data
 ```
 
 `suite.only("totals")` runs only cases whose full name contains the
-needle (the rest count as filtered), `suite.ok()` and
-`suite.exit_code()` summarize the run, and native `test` blocks can
-assert on `Check.ok` directly when a suite is more than a test needs.
+needle (the rest, including skips, count as filtered), `suite.ok()`
+and `suite.exit_code()` summarize the run, and native `test` blocks
+can assert on `Check.ok` directly when a suite is more than a test
+needs. Anti-vacuum: an empty, all-skipped, or all-filtered suite is
+**not** ok and exits 1; `all_of([])` fails. A green result always
+means at least one case actually passed. Verdict integrity: counters
+and the log are `priv` (read them via `passed_count()` /
+`failed_count()` / `skipped_count()` / `filtered_count()` /
+`log_lines()`), the filter must be declared exactly once, before any
+case, with a non-empty needle (a late, repeated, or empty filter is
+a recorded failure), a case name may be declared only once (no
+retry-masking), an unclosed group is not ok, empty suite/case/
+skip/group names fail, report lines are flattened (a name or
+message carrying a newline cannot forge an `ok`/summary line for
+a grep-based gate), and for CI gates
+`ok_strict()` / `exit_code_strict()` require that nothing was
+skipped or filtered either. `suite.reset()` clears all verdict
+state for reuse; a fresh `Suite` per run is preferred. Instances
+(`Suite`, `Mock`, `Spy`, `Snapshots`, `Coverage`, `Client`) are not
+safe to share across parallel tests — one instance per test.
 
 ## Assertions
 
@@ -68,8 +104,10 @@ assert on `Check.ok` directly when a suite is more than a test needs.
 
 `Fixture.new(factory)` builds a value from a plain function;
 `fixture.reset()` rebuilds it, so each case starts from identical
-state. `Fixtures` holds named string payloads (seed data, canned
-documents) with `set` / `get` / `expect`. `Factory` mints deterministic
+state (`resets_count()` reads the reset tally). `Fixtures` holds
+named string payloads (seed data, canned documents) with `set` /
+`get` / `expect`; `set` returns a `Check` and refuses to silently
+overwrite a name holding a different value. `Factory` mints deterministic
 unique values without randomness: `next_id("user")` gives `user-1`,
 `user-2`, ... and `next_email("example.test")` builds on the same
 counter.
@@ -95,7 +133,16 @@ A `Mock` answers from stubs — `when_exact`, `when_prefix`,
 repeats). `fallback(reply)` answers unmatched calls, `strict()` records
 them instead, `expect_times(arg, n)` declares a call-count expectation,
 and `verify()` fails on unmet expectations, unused stubs, or unmatched
-calls in strict mode.
+calls in strict mode — and on a mock with no expectations, stubs, or
+strict mode at all (vacuous). An empty-reply sequence stub and an
+empty prefix/contains pattern never match (use `when_any` for a
+deliberate catch-all), so they surface as unused/unmatched instead
+of silently answering everything; `verify_subsequence([])` is
+vacuous and fails. Recorded calls are `priv` — they can only be
+produced by `call()`, never forged to satisfy a verification.
+`mock.reset()` is a full per-test reset (calls, expectations, stub
+usage, strict mode and fallback; stub definitions are kept), and
+`client.reset()` clears recorded HTTP history.
 
 ## Snapshots
 
@@ -110,12 +157,25 @@ snapshot "greeting" differs:
 + budi
 ```
 
-A name seen for the first time is recorded and reported as a failure,
-so unreviewed output is never blessed silently; `accept_new()` opts
-into recording quietly, and `update(name, actual)` is the deliberate
-refresh path. `serialize()` / `Snapshots.parse(text)` round-trip the
-store as one plain-text document (`=== name` headers, names sorted)
-that lives comfortably under version control. `scrub_digits(text)`
+A name seen for the first time is recorded as **pending** and every
+`check` of it fails — including a retry in the same run — until
+`reviewed(name)` is called or the serialized document is reviewed
+and parsed back in a later run, so unreviewed output is never
+blessed silently. `accept_new()` opts into recording quietly
+(`require_review()` turns it back off), `update(name, actual)` is
+the deliberate refresh path and returns a failure carrying the diff
+when anything changed, and `set(name, value)` seeds a reviewed value
+but refuses to overwrite a different one. `serialize()` /
+`Snapshots.parse(text)` round-trip the store as one plain-text
+document (`=== name` headers, names sorted) that lives comfortably
+under version control; body lines that look like headers are
+escaped so snapshot text cannot forge entries, names are validated,
+and a document with duplicate names (even identical ones) or junk
+outside entries fails every `check` (`verify()` reports the
+problems), `set`/`update`/`reviewed` refuse a malformed store, a
+malformed store serializes as a malformed document (no laundering
+through `parse(serialize(x))`), and `set`/`update` with the
+identical text still fail while a name is pending review. `scrub_digits(text)`
 replaces digit runs with `#` for output embedding ids or timestamps,
 and `diff_lines(expected, actual)` is available on its own.
 
@@ -131,11 +191,63 @@ let verdict = bloodstack_test.for_all_pair_i64(42, 200, -1000, 1000,
     |a, b| bloodstack_test.expect_eq_i64(a + b, b + a, "a + b"))
 ```
 
-`for_all_i64`, `for_all_pair_i64`, `for_all_str` and `for_all_vec_i64`
-run a property over generated cases. An integer counterexample shrinks
-toward the range floor by bisection, and every failure message carries
-the seed and case index, so the exact run replays from the message
-alone.
+`for_all_i64`, `for_all_pair_i64`, `for_all_str`, `for_all_vec_i64`
+and `for_all_bytes` run a property over generated cases.
+Counterexamples shrink (bisection for integers/pairs, chunk deletion
+for strings/vectors/bytes; the shrunk value always still fails, even
+for non-monotonic properties) and every failure message carries the
+seed, case index, and the counterexample escaped/hex-encoded, so the
+exact run replays from the message alone. `cases == 0`, an empty alphabet, a reversed range (`lo > hi`), and
+`max_len`/`max_count` of 0 fail as vacuous instead of passing
+(shrinking is overflow-safe at full i64 width), and `cases` above
+`MAX_CASES` (1,000,000) fails immediately instead of hanging the
+suite until a CI timeout — split larger campaigns across seeds.
+The same bound applies to the fuzz and differential runners, whose
+`max_len` is likewise capped at `MAX_GENERATED`. `Rng` is splitmix64
+with rejection sampling (no modulo bias), whole-UTF-8-character
+string generation, and a raw-bytes generator for binary parsers.
+
+## Fuzz and differential harness
+
+`Corpus` + `fuzz_bytes` / `fuzz_str` run corpus seeds verbatim
+(historical crash inputs become regressions) and then seeded
+mutations — bit flips, interesting bytes, truncation, chunk
+delete/duplicate/splice, 4-byte length-field corruption, byte runs —
+bounded by `max_len`, deterministic per seed, with shrunk hex
+counterexamples. `truncate_sweep` exercises every prefix of a valid
+record (WAL/torn-write shape). `fuzz_segments` mutates dot-segmented
+tokens (JWT shape: drop/duplicate/swap/empty segment, padding,
+alg-confusion strings). `fuzz_lines` mutates line-oriented text at
+line granularity (dropped/duplicated/swapped lines, separator
+corruption and space-before-colon, CRLF/LF mixing, missing final
+newline, one absurdly long line, whole-document duplication,
+leading-whitespace continuation confusion) for header/config/mail
+parsers, and every fourth `fuzz_bytes` case first recombines two
+corpus seeds (`crossover_bytes`: prefix of one, suffix of another).
+Corpora check in as hex lines: `corpus.to_hex_lines()` writes one
+`hex:...` line per seed (the spelling failure messages print, so a
+counterexample pastes straight back via `add_hex`), and
+`parse_hex_corpus(text)` reads them back all-or-nothing — a typo
+fails with its line number instead of silently dropping a
+regression input, and a seeds-free text fails as vacuous.
+`Corpus.add_unique` dedups byte-for-byte. Empty corpus,
+`cases == 0`, or `max_len == 0` fail as vacuous, and a corpus seed
+longer than `max_len` fails instead of being silently truncated
+(fuzz/lines) or run verbatim past the bound (differential); hex
+seeds and segment/corpus inputs over `MAX_GENERATED` fail too. A target returns a `Check`: pass when
+the input is handled cleanly, fail when an invariant breaks (e.g. an
+invalid signature accepted, a lying length field trusted). Panics
+and hangs still kill the process, so run fuzz targets in their own
+test/process with a CI timeout. Parser-specific corpora belong to
+the owning package.
+
+`differential_str_corpus`, `differential_verdict_corpus`
+(accept/reject agreement), `differential_bytes_corpus`,
+`differential_bytes` (generated mutations, shrunk divergences) and
+`differential_i64` compare a subject against an **independent**
+oracle — a reference parser, the toolchain, a naive model. Comparing
+a function against a helper that shares its core algorithm proves
+nothing and is not what this is for.
 
 ## HTTP test client
 
@@ -160,23 +272,51 @@ let verdict = bloodstack_test.expect_status(health, 200, "GET /health")
 Requests build with `get_request` / `post_request` / `put_request` /
 `patch_request` / `delete_request` and chain `.with_header(...)`,
 `.with_query(...)`, `.with_body(...)`; `req.url()`, `req.header(name)`
-(case-insensitive) and `req.query_param(name)` read them back.
+(case-insensitive; setting a header replaces any case-variant) and
+`req.query_param(name)` read them back. A path may carry a query
+string — `client.get("/search?q=a+b")` is path `/search` plus query
+`q=a b` (percent-decoded, fragment dropped, path kept verbatim so
+`/users/a%2Fb` stays one segment) — and `url()` percent-encodes
+query keys/values so a value cannot smuggle extra pairs.
 Responses build with `Response.text` / `Response.json` and chain
 `.with_header(...)`.
 
 `Client.with_routes()` swaps the handler for a route table:
-`client.route("GET", "/users/:id", 200, "user {id}")` captures one path
-segment per `:param` and substitutes `{param}` in the body; unmatched
-requests get a 404 naming the method and path. Either way the client
-records history (`request_count`, `last_request`,
-`verify_requested(method, path)`), and `expect_status`,
-`expect_success`, `expect_header`, `expect_header_contains`,
-`expect_body_eq`, `expect_body_contains` and `expect_json_field`
-(flat string, number and boolean fields) assert on responses.
+`client.route("GET", "/users/:id", 200, "user {id}")` captures one
+non-empty path segment per `:param` (empty segment, empty or
+duplicated param name never matches) and substitutes `{param}` in
+the body in a single pass, so a captured value that looks like a
+placeholder is inserted verbatim; unmatched requests get a 404
+naming the method and path. Either way the client records history
+(`request_count`, `last_request`, `verify_requested(method, path)` —
+a query string in `path` must match the recorded query exactly), and
+`expect_status`, `expect_success`, `expect_header`,
+`expect_header_contains`, `expect_body_eq`, `expect_body_contains`
+and `expect_json_field` assert on responses. `expect_json_field`
+reads a **top-level** field only (a nested same-name field cannot
+shadow it), returns string values unescaped, number/boolean/null
+as their token, and an object/array value as its raw JSON slice.
 
 ## Coverage
 
-Coverage is a recording and reporting model fed explicitly:
+Coverage is a recording and reporting **model** fed explicitly —
+it does not instrument code, and a percent is only as honest as the
+hits fed in. What it guarantees is non-vacuity: no declared lines is
+0.0% (never 100%), `gate()` fails on an empty model at any minimum,
+totals never shrink below lines already hit (percent never exceeds
+100), hits for undeclared files count nothing, and branches carry
+identity (`branch_at(file, line, taken)`) so merging a run with
+itself is idempotent. `gate()` also fails when no line was hit at
+all (even at a 0% minimum) or the minimum is not a percent in
+[0, 100]; `gate_full` fails when no branch was recorded; branch
+records for undeclared files count nothing (no phantom files),
+`branch_at` on line 0 or past the declared total counts nothing
+(no phantom branches), an unnamed file cannot be declared, and
+report file names are flattened against line forgery;
+declared totals are clamped to `MAX_COVERAGE_LINES` and
+`hit_range` is bounded by the declared total, so reports stay
+bounded. `gate_full(min_lines, min_branches,
+min_files)` also requires a minimum number of declared files.
 `declare(file, total_lines)` registers a file, `hit(file, line)` and
 `hit_range` record executed lines from instrumentation points or a
 runner, and `branch(file, taken)` counts branch outcomes. From there:
@@ -196,11 +336,14 @@ overall: 90.0%
 
 ```bash
 blood check
-blood test    # 33 tests of the framework itself
+BLOOD_NO_VERDICT_CACHE=1 blood test   # execute, don't trust cached verdicts
 cd examples && blood run     # example exercising every part
+bash ci-smoke.sh             # suite (no verdict cache) + example verbatim
+                             # + clean consumer + verdict-forge probe
 ```
 
-Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
+Requires Blood 0.0.28 (pinned in `workspace.blood`). Blood is
+pre-alpha; APIs may change with the language.
 
 ## License
 

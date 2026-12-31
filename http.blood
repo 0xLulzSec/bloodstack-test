@@ -18,14 +18,136 @@ pub struct Request {
     pub body: str
 }
 
+// A path may carry a query string (and a fragment, which a real
+// client never sends): "/search?q=ana#top" is path "/search" plus
+// query q=ana, so route matching, handler path comparisons and
+// query_param() all see the same request a server would. Query
+// keys/values are percent-decoded ("+" means space, as in a query
+// string); the path itself is kept verbatim, so an encoded segment
+// ("/users/a%2Fb") stays one segment with the raw value "a%2Fb".
 pub fn Request.new(method: str, path: str) -> Request {
+    let query = Map.new<str, str>()
+    let qs = query_part(path)
+    if qs is .Some(text) { parse_query_into(mut query, text) }
     Request {
         method: method.clone(),
-        path: path.clone(),
-        query: Map.new<str, str>(),
+        path: path_part(path),
+        query: query,
         headers: Map.new<str, str>(),
         body: "".clone(),
     }
+}
+
+fn path_part(path: str) -> str {
+    let end = path.len()
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        let b = path.byte(i)
+        if b == 63 || b == 35 { end = i; break }
+        i = i + 1
+    }
+    path[0..end].clone()
+}
+
+fn query_part(path: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= path.len() { break }
+        let b = path.byte(i)
+        if b == 35 { return .None }
+        if b == 63 {
+            let rest = path[i + 1..path.len()]
+            let j: u64 = 0
+            loop {
+                if j >= rest.len() { break }
+                if rest.byte(j) == 35 { return .Some(rest[0..j].clone()) }
+                j = j + 1
+            }
+            return .Some(rest.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+fn parse_query_into(mut query: Map<str, str>, text: str) {
+    if text.is_empty() { return }
+    let pairs = text.split("&")
+    let i: u64 = 0
+    loop {
+        if i >= pairs.len() { break }
+        let pair = pairs[i]
+        if !pair.is_empty() {
+            let eq = try pair.find("=")
+            let at = eq.ok()
+            if at is .Some(pos) {
+                let key = percent_decode(pair[0..pos].clone())
+                if !key.is_empty() {
+                    query.insert(key, percent_decode(pair[pos + 1..pair.len()].clone()))
+                }
+            } else {
+                let key = percent_decode(pair.clone())
+                if !key.is_empty() { query.insert(key, "".clone()) }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn percent_decode(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 37 && i + 2 < text.len() {
+            let hi = hex_value(text.byte(i + 1))
+            let lo = hex_value(text.byte(i + 2))
+            if hi <= 15 && lo <= 15 {
+                buf.push_byte((hi * 16 + lo).to_u8())
+                i = i + 3
+                continue
+            }
+            buf.push_byte(b)
+            i = i + 1
+        } else if b == 43 {
+            buf.push_byte(32)
+            i = i + 1
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? text.clone()
+}
+
+// Percent-encode everything outside the RFC 3986 unreserved set, so
+// a query value containing "&" or "=" cannot smuggle extra pairs
+// into url() (with_query("q", "a&admin=true") stays one pair).
+fn percent_encode(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
+        if unreserved {
+            buf.push_byte(b)
+        } else {
+            buf.push_str("%")
+            buf.push_str(hex_digit_upper(b.to_u64() >> 4))
+            buf.push_str(hex_digit_upper(b.to_u64() & 15))
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? text.clone()
+}
+
+fn hex_digit_upper(nibble: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    digits[nibble..nibble + 1].clone()
 }
 
 pub fn get_request(path: str) -> Request { Request.new("GET", path) }
@@ -47,8 +169,26 @@ pub fn patch_request(path: str, body: str) -> Request {
 pub fn delete_request(path: str) -> Request { Request.new("DELETE", path) }
 
 pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
-    r.headers.insert(name.clone(), value.clone())
+    r.headers = set_header(r.headers, name, value)
     r
+}
+
+// Header names are case-insensitive, so setting "x-a" after "X-A"
+// replaces it instead of leaving two entries whose lookup winner
+// depends on sort order.
+fn set_header(headers: Map<str, str>, name: str, value: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let keys = sorted_keys(headers)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        if !std.text.eq_ignore_ascii_case(keys[i], name) {
+            out.insert(keys[i].clone(), headers.lookup(keys[i]) ?? "")
+        }
+        i = i + 1
+    }
+    out.insert(name.clone(), value.clone())
+    out
 }
 
 pub fn Request.with_query(move r: Request, name: str, value: str) -> Request {
@@ -76,7 +216,7 @@ pub fn Request.url(r: Request) -> str {
     let i: u64 = 0
     loop {
         if i >= keys.len() { break }
-        parts.push("${keys[i]}=${r.query.lookup(keys[i]) ?? ""}")
+        parts.push("${percent_encode(keys[i])}=${percent_encode(r.query.lookup(keys[i]) ?? "")}")
         i = i + 1
     }
     "${r.path}?${std.text.join(parts, "&")}"
@@ -87,8 +227,8 @@ fn sorted_keys(map: Map<str, str>) -> Vec<str> {
     let view = map.keys_view()
     let i: u64 = 0
     loop {
-        if i >= view.len() { break }
-        keys.push(view[i].clone())
+        if i >= view .len() { break }
+        keys.push(view [i].clone())
         i = i + 1
     }
     keys.sort()
@@ -131,7 +271,7 @@ pub fn Response.json(status: u64, body: str) -> Response {
 }
 
 pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
-    r.headers.insert(name.clone(), value.clone())
+    r.headers = set_header(r.headers, name, value)
     r
 }
 
@@ -157,17 +297,19 @@ pub struct Route {
 }
 
 pub struct Client {
-    pub history: Vec<Request>
-    handler: fn(move Request) -> Response
-    routes: Vec<Route>
-    use_routes: bool
+    // History is private: requests can only be recorded by send(),
+    // never forged to satisfy verify_requested().
+    priv history: Vec<Request>
+    priv handler: fn (move Request) -> Response
+    priv routes: Vec<Route>
+    priv use_routes: bool
 }
 
 fn not_found_handler(move req: Request) -> Response {
     Response.text(404, "not found: ${req.method} ${req.path}")
 }
 
-pub fn Client.with_handler(handler: fn(move Request) -> Response) -> Client {
+pub fn Client.with_handler(handler: fn (move Request) -> Response) -> Client {
     Client {
         history: Vec.new<Request>(),
         handler: handler,
@@ -191,10 +333,10 @@ pub fn Client.with_routes() -> Client {
 
 pub fn Client.route(mut c: Client, method: str, pattern: str, status: u64, body: str) {
     c.routes.push(Route {
-        method: method.clone(),
-        pattern: pattern.clone(),
-        status: status,
-        body: body.clone(),
+            method: method.clone(),
+            pattern: pattern.clone(),
+            status: status,
+            body: body.clone(),
     })
 }
 
@@ -233,7 +375,15 @@ fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
     loop {
         if i >= want.len() { break }
         if want[i].starts_with(":") {
-            params.insert(want[i][1..want[i].len()].clone(), got[i].clone())
+            let name = want[i][1..want[i].len()]
+            // A param captures one non-empty segment under a
+            // non-empty, unique name: "/users/" must not match
+            // "/users/:id" with id="", and "/:id/:id" must not
+            // silently keep only the second capture.
+            if name.is_empty() || got[i].is_empty() || params.contains(name) {
+                return .None
+            }
+            params.insert(name.clone(), got[i].clone())
         } else if want[i] != got[i] {
             return .None
         }
@@ -242,16 +392,35 @@ fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
     .Some(params)
 }
 
+// Single-pass substitution: a captured value that itself looks
+// like a placeholder ("{b}") is inserted verbatim, never rescanned
+// and replaced by another param's value. Unknown placeholders stay
+// literal.
 fn fill_template(body: str, params: Map<str, str>) -> str {
-    let out = body.clone()
-    let keys = sorted_keys(params)
+    let buf = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
-        if i >= keys.len() { break }
-        out = out.replace("{${keys[i]}}", params.lookup(keys[i]) ?? "")
+        if i >= body.len() { break }
+        if body.byte(i) == 123 {
+            let j = i + 1
+            loop {
+                if j >= body.len() || body.byte(j) == 125 { break }
+                j = j + 1
+            }
+            if j < body.len() && j > i + 1 {
+                let name = body[i + 1..j]
+                let value = params.lookup(name)
+                if value is .Some(text) {
+                    buf.push_str(text)
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        buf.push_byte(body.byte(i))
         i = i + 1
     }
-    out
+    buf.to_str() ?? body.clone()
 }
 
 pub fn Client.get(mut c: Client, path: str) -> Response {
@@ -272,21 +441,49 @@ pub fn Client.delete(mut c: Client, path: str) -> Response {
 
 pub fn Client.request_count(c: Client) -> u64 { c.history.len() }
 
+// Clear recorded history for the next test; handler/routes (the
+// client's shape) are kept.
+pub fn Client.reset(mut c: Client) {
+    c.history = Vec.new<Request>()
+}
+
 pub fn Client.last_request(c: Client) -> Option<Request> {
     if c.history.is_empty() { return .None }
     .Some(c.history[c.history.len() - 1].clone())
 }
 
+// `path` may carry a query string; when it does, the recorded
+// request's query must match it exactly (decoded), not just the
+// path. Without a query, only method + path are compared.
 pub fn Client.verify_requested(c: Client, method: str, path: str) -> Check {
+    let want_path = path_part(path)
+    let want_query = Map.new<str, str>()
+    let qs = query_part(path)
+    if qs is .Some(text) { parse_query_into(mut want_query, text) }
     let i: u64 = 0
     loop {
         if i >= c.history.len() { break }
-        if c.history[i].method == method && c.history[i].path == path {
-            return check_pass()
+        if c.history[i].method == method && c.history[i].path == want_path {
+            if qs is .None { return check_pass() }
+            if query_maps_equal(c.history[i].query, want_query) { return check_pass() }
         }
         i = i + 1
     }
     check_fail("client: expected a ${method} ${path} request among ${c.history.len()} sent")
+}
+
+fn query_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    let keys = sorted_keys(b)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let av = a.lookup(keys[i])
+        let bv = b.lookup(keys[i])
+        if av is .None || (av ?? "") != (bv ?? "") { return false }
+        i = i + 1
+    }
+    true
 }
 
 // ---------- response assertions ----------
@@ -342,42 +539,220 @@ pub fn expect_json_field(body: str, field: str, expected: str, label: str) -> Ch
     expect_eq_str(value ?? "", expected, "${label} JSON field ${field}")
 }
 
+// Top-level field of a JSON object only: a nested object's field of
+// the same name ({"a":{"name":"evil"},"name":"good"}) must not
+// shadow the top-level one, and string contents are never mistaken
+// for structure. String values are returned unescaped (the actual
+// value), number/boolean/null as their token, and an object/array
+// value as its raw JSON slice. Malformed input, a non-object top
+// level, or an absent field yields None. Duplicate top-level keys:
+// the first wins.
 pub fn json_field(body: str, field: str) -> Option<str> {
-    let needle = "\"${field}\""
-    let at = try body.find(needle)
-    let start = at.ok()
-    if start is .None { return .None }
-    let i = (start ?? 0) + needle.len()
+    let i = json_skip_ws(body, 0)
+    if i >= body.len() || body.byte(i) != 123 { return .None }
+    i = json_skip_ws(body, i + 1)
+    if i < body.len() && body.byte(i) == 125 { return .None }
     loop {
+        if i >= body.len() || body.byte(i) != 34 { return .None }
+        let key_end = json_string_end(body, i)
+        if key_end is .None { return .None }
+        let key = json_string_value(body, i, key_end ?? i)
+        i = json_skip_ws(body, key_end ?? i)
+        if i >= body.len() || body.byte(i) != 58 { return .None }
+        i = json_skip_ws(body, i + 1)
         if i >= body.len() { return .None }
+        let value = "".clone()
         let b = body.byte(i)
-        if b == 58 { i = i + 1; break }
-        if b != 32 && b != 9 { return .None }
-        i = i + 1
-    }
-    loop {
-        if i >= body.len() { return .None }
-        let b = body.byte(i)
-        if b != 32 && b != 9 { break }
-        i = i + 1
-    }
-    if i >= body.len() { return .None }
-    if body.byte(i) == 34 {
-        let j = i + 1
-        loop {
-            if j >= body.len() { return .None }
-            if body.byte(j) == 34 { break }
-            if body.byte(j) == 92 { j = j + 1 }
-            j = j + 1
+        if b == 34 {
+            let end = json_string_end(body, i)
+            if end is .None { return .None }
+            value = json_string_value(body, i, end ?? i)
+            i = end ?? i
+        } else if b == 123 || b == 91 {
+            let end = json_balanced_end(body, i)
+            if end is .None { return .None }
+            value = body[i..(end ?? i)].clone()
+            i = end ?? i
+        } else {
+            let j = i
+            loop {
+                if j >= body.len() { break }
+                let c = body.byte(j)
+                if c == 44 || c == 125 || c == 32 || c == 9 || c == 10 || c == 13 { break }
+                j = j + 1
+            }
+            if j == i { return .None }
+            value = body[i..j].clone()
+            i = j
         }
-        return .Some(body[i + 1..j].clone())
+        if key == field { return .Some(value) }
+        i = json_skip_ws(body, i)
+        if i < body.len() && body.byte(i) == 44 {
+            i = json_skip_ws(body, i + 1)
+            continue
+        }
+        return .None
     }
-    let j = i
+}
+
+fn json_skip_ws(body: str, from: u64) -> u64 {
+    let i = from
     loop {
-        if j >= body.len() { break }
-        let b = body.byte(j)
-        if b == 44 || b == 125 || b == 93 || b == 32 || b == 10 { break }
-        j = j + 1
+        if i >= body.len() { break }
+        let b = body.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 { break }
+        i = i + 1
     }
-    .Some(body[i..j].clone())
+    i
+}
+
+// Index just past the closing quote of the string starting at
+// `from` (which must be the opening quote), or None if unterminated
+// or an escape is malformed.
+fn json_string_end(body: str, from: u64) -> Option<u64> {
+    let i = from + 1
+    loop {
+        if i >= body.len() { return .None }
+        let b = body.byte(i)
+        if b == 34 { return .Some(i + 1) }
+        if b == 92 {
+            if i + 1 >= body.len() { return .None }
+            let e = body.byte(i + 1)
+            if e == 117 {
+                if i + 5 >= body.len() { return .None }
+                let k: u64 = 0
+                loop {
+                    if k >= 4 { break }
+                    if hex_value(body.byte(i + 2 + k)) > 15 { return .None }
+                    k = k + 1
+                }
+                i = i + 6
+            } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                i = i + 2
+            } else {
+                return .None
+            }
+        } else if b < 32 {
+            return .None
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+fn json_hex4(body: str, from: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    loop {
+        if k >= 4 { break }
+        v = v * 16 + hex_value(body.byte(from + k))
+        k = k + 1
+    }
+    v
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + (cp >> 6)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + (cp >> 12)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else {
+        buf.push_byte((240 + (cp >> 18)).to_u8())
+        buf.push_byte((128 + ((cp >> 12) & 63)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    }
+}
+
+// Unescaped contents of the string spanning [from, end).
+fn json_string_value(body: str, from: u64, end: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = from + 1
+    let last = if end > from { end - 1 } else { from }
+    loop {
+        if i >= last { break }
+        let b = body.byte(i)
+        if b != 92 {
+            buf.push_byte(b)
+            i = i + 1
+            continue
+        }
+        let e = body.byte(i + 1)
+        if e == 110 {
+            buf.push_byte(10)
+            i = i + 2
+        } else if e == 114 {
+            buf.push_byte(13)
+            i = i + 2
+        } else if e == 116 {
+            buf.push_byte(9)
+            i = i + 2
+        } else if e == 98 {
+            buf.push_byte(8)
+            i = i + 2
+        } else if e == 102 {
+            buf.push_byte(12)
+            i = i + 2
+        } else if e == 117 {
+            let cp = json_hex4(body, i + 2)
+            i = i + 6
+            if cp >= 55296 && cp <= 56319 {
+                // High surrogate: combine with a following low one,
+                // else emit the replacement character.
+                if i + 5 < last && body.byte(i) == 92 && body.byte(i + 1) == 117 {
+                    let lo = json_hex4(body, i + 2)
+                    if lo >= 56320 && lo <= 57343 {
+                        push_utf8(mut buf, 65536 + (cp - 55296) * 1024 + (lo - 56320))
+                        i = i + 6
+                    } else {
+                        push_utf8(mut buf, 65533)
+                    }
+                } else {
+                    push_utf8(mut buf, 65533)
+                }
+            } else if cp >= 56320 && cp <= 57343 {
+                push_utf8(mut buf, 65533)
+            } else {
+                push_utf8(mut buf, cp)
+            }
+        } else {
+            // \" \\ \/ and anything json_string_end let through.
+            buf.push_byte(e)
+            i = i + 2
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+// Index just past the balanced {}/[] value starting at `from`,
+// respecting strings; None if unbalanced or mismatched.
+fn json_balanced_end(body: str, from: u64) -> Option<u64> {
+    let stack = Vec.new<u8>()
+    let i = from
+    loop {
+        if i >= body.len() { return .None }
+        let b = body.byte(i)
+        if b == 34 {
+            let end = json_string_end(body, i)
+            if end is .None { return .None }
+            i = end ?? i
+            continue
+        }
+        if b == 123 || b == 91 {
+            stack.push(b)
+        } else if b == 125 || b == 93 {
+            if stack.is_empty() { return .None }
+            let open = stack[stack.len() - 1]
+            if (open == 123 && b != 125) || (open == 91 && b != 93) { return .None }
+            let drop = stack.pop() ?? 0
+            let _ = drop
+            if stack.is_empty() { return .Some(i + 1) }
+        }
+        i = i + 1
+    }
 }

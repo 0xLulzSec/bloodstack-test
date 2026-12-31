@@ -18,11 +18,13 @@ pub struct Call {
 
 pub struct Spy {
     pub name: str
-    pub calls: Vec<Call>
-    handler: fn(str) -> str
+    // Recorded calls are private: they can only be produced by
+    // call(), never forged to satisfy a verification.
+    priv calls: Vec<Call>
+    priv handler: fn (str) -> str
 }
 
-pub fn Spy.new(name: str, handler: fn(str) -> str) -> Spy {
+pub fn Spy.new(name: str, handler: fn (str) -> str) -> Spy {
     Spy { name: name.clone(), calls: Vec.new<Call>(), handler: handler }
 }
 
@@ -112,6 +114,9 @@ pub fn Spy.verify_order(s: Spy, expected: Vec<str>) -> Check {
 
 // `expected` appears as a subsequence of the recorded arguments.
 pub fn Spy.verify_subsequence(s: Spy, expected: Vec<str>) -> Check {
+    if expected.is_empty() {
+        return check_fail("spy ${s.name}: empty subsequence is vacuous (it matches every call history)")
+    }
     let at: u64 = 0
     let i: u64 = 0
     loop {
@@ -138,21 +143,21 @@ const MATCH_CONTAINS: u64 = 2
 const MATCH_ANY: u64 = 3
 
 pub struct Stub {
-    pub pattern: str
-    pub used: u64
-    kind: u64
-    replies: Vec<str>
-    next: u64
+    priv pattern: str
+    priv used: u64
+    priv kind: u64
+    priv replies: Vec<str>
+    priv next: u64
 }
 
 pub struct Mock {
     pub name: str
-    pub calls: Vec<Call>
-    pub unexpected: Vec<str>
-    stubs: Vec<Stub>
-    fallback: str
-    strict: bool
-    expectations: Vec<(str, u64)>
+    priv calls: Vec<Call>
+    priv unexpected: Vec<str>
+    priv stubs: Vec<Stub>
+    priv fallback: str
+    priv strict: bool
+    priv expectations: Vec<(str, u64)>
 }
 
 pub fn Mock.new(name: str) -> Mock {
@@ -177,11 +182,11 @@ pub fn Mock.fallback(mut m: Mock, reply: str) {
 
 fn Mock.add_stub(mut m: Mock, kind: u64, pattern: str, replies: Vec<str>) {
     m.stubs.push(Stub {
-        pattern: pattern.clone(),
-        used: 0,
-        kind: kind,
-        replies: replies.clone(),
-        next: 0,
+            pattern: pattern.clone(),
+            used: 0,
+            kind: kind,
+            replies: replies.clone(),
+            next: 0,
     })
 }
 
@@ -220,9 +225,18 @@ pub fn Mock.when_any_sequence(mut m: Mock, replies: Vec<str>) {
 }
 
 fn stub_matches(stub: Stub, arg: str) -> bool {
+    // A stub with no replies can never answer: it must not match
+    // (dispatch used to compute replies[len - 1] and trap on the
+    // u64 underflow), so verify() reports it unused and strict
+    // mode reports the call unmatched. An empty prefix/contains
+    // pattern matches every argument, silently shadowing every
+    // later stub; treat it as never matching for the same reason
+    // (use when_any for a deliberate catch-all). Exact "" stays a
+    // legitimate exact match.
+    if stub.replies.is_empty() { return false }
     if stub.kind == MATCH_EXACT { return arg == stub.pattern }
-    if stub.kind == MATCH_PREFIX { return arg.starts_with(stub.pattern) }
-    if stub.kind == MATCH_CONTAINS { return arg.contains(stub.pattern) }
+    if stub.kind == MATCH_PREFIX { return !stub.pattern.is_empty() && arg.starts_with(stub.pattern) }
+    if stub.kind == MATCH_CONTAINS { return !stub.pattern.is_empty() && arg.contains(stub.pattern) }
     true
 }
 
@@ -238,8 +252,9 @@ fn Mock.dispatch(mut m: Mock, arg: str) -> str {
         if i >= m.stubs.len() { break }
         if stub_matches(m.stubs[i], arg) {
             let stub = m.stubs[i].clone()
+            // stub_matches guarantees replies is non-empty here.
             let idx = if stub.next < stub.replies.len() { stub.next } else { stub.replies.len() - 1 }
-            let reply = if stub.replies.is_empty() { m.fallback.clone() } else { stub.replies[idx].clone() }
+            let reply = stub.replies[idx].clone()
             m.stubs[i].used = stub.used + 1
             m.stubs[i].next = stub.next + 1
             return reply
@@ -272,6 +287,9 @@ pub fn Mock.expect_times(mut m: Mock, arg: str, times: u64) {
 // All declared expectations hold, every stub was used at least once, and
 // (in strict mode) no call went unmatched.
 pub fn Mock.verify(m: Mock) -> Check {
+    if m.expectations.is_empty() && m.stubs.is_empty() && !m.strict {
+        return check_fail("mock ${m.name}: verify() with no expectations, stubs, or strict mode is vacuous (declare what must happen first)")
+    }
     let i: u64 = 0
     loop {
         if i >= m.expectations.len() { break }
@@ -297,9 +315,17 @@ pub fn Mock.verify(m: Mock) -> Check {
     check_pass()
 }
 
+// Full per-test reset: calls, unmatched calls, expectations, stub
+// usage/sequence position, strict mode and fallback all return to
+// defaults, so nothing from one test leaks into the next. Stub
+// definitions are kept (they are the mock's shape); re-declare
+// strict()/fallback()/expect_times() per test or build a fresh Mock.
 pub fn Mock.reset(mut m: Mock) {
     m.calls = Vec.new<Call>()
     m.unexpected = Vec.new<str>()
+    m.expectations = Vec.new<(str, u64)>()
+    m.strict = false
+    m.fallback = "".clone()
     let i: u64 = 0
     loop {
         if i >= m.stubs.len() { break }

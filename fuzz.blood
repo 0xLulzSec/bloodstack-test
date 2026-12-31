@@ -13,13 +13,14 @@ namespace bloodstack_test
 // shrinking, and replayable counterexamples (seed + case + hex).
 //
 // Anti-vacuum: cases == 0, an empty corpus, or max_len == 0 fail
-// instead of passing. Parser-specific corpora (JWT segments, MIME
+// instead of passing, and a corpus seed longer than max_len fails
+// instead of being silently truncated (or run past the bound). Parser-specific corpora (JWT segments, MIME
 // boundaries, WAL records, ...) belong to the owning package; seed
 // them here and every historical crash case becomes a regression
 // input by adding it to the corpus.
 
 pub struct Corpus {
-    seeds: Vec<Vec<u8>>
+    priv seeds: Vec<Vec<u8>>
 }
 
 pub fn Corpus.new() -> Corpus {
@@ -138,8 +139,8 @@ pub fn mutate_bytes(mut rng: Rng, input: Vec<u8>, max_len: u64) -> Vec<u8> {
             let span = 1 + rng.u64_below(8)
             let i: u64 = 0
             loop {
-                if i >= span || from + i >= data.len() || to + i >= data.len() { break }
-                data[to + i] = data[from + i]
+                if i >= span || from +i >= data.len() || to + i >= data.len() { break }
+                data[to + i] = data[from +i]
                 i = i + 1
             }
         } else if op == 7 && data.len() >= 4 {
@@ -169,9 +170,31 @@ pub fn mutate_bytes(mut rng: Rng, input: Vec<u8>, max_len: u64) -> Vec<u8> {
     data
 }
 
+// Corpus seeds run verbatim, so a seed longer than max_len is a
+// configuration error, not something to truncate silently (the
+// regression input would never actually be exercised) or to run
+// past the bound the caller declared.
+fn corpus_seed_bound(corpus: Corpus, max_len: u64, seed: u64) -> Check {
+    let i: u64 = 0
+    loop {
+        if i >= corpus.len() { break }
+        if corpus.get(i).len() > max_len {
+            return check_fail("corpus seed ${i} is ${corpus.get(i).len()} bytes, over max_len=${max_len} (seed ${seed}); raise max_len or split the seed instead of silently truncating a regression input")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
 fn fuzz_vacuous(seed: u64, cases: u64, max_len: u64, corpus_len: u64) -> Check {
     if cases == 0 {
         return check_fail("fuzz vacuous (seed ${seed}): cases=0 proves nothing")
+    }
+    if cases > MAX_CASES {
+        return check_fail("fuzz cases=${cases} exceeds MAX_CASES=${MAX_CASES} (seed ${seed}); split the campaign across seeds instead of hanging the suite")
+    }
+    if max_len > MAX_GENERATED {
+        return check_fail("fuzz max_len=${max_len} exceeds MAX_GENERATED=${MAX_GENERATED} (seed ${seed}); one generated input must stay bounded")
     }
     if corpus_len == 0 {
         return check_fail("fuzz vacuous (seed ${seed}): empty corpus, seed it with valid and historical crash inputs")
@@ -187,10 +210,12 @@ fn fuzz_vacuous(seed: u64, cases: u64, max_len: u64, corpus_len: u64) -> Check {
 pub fn fuzz_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (Vec<u8>) -> Check) -> Check {
     let guard = fuzz_vacuous(seed, cases, max_len, corpus.len())
     if !guard.ok { return guard }
+    let oversized = corpus_seed_bound(corpus, max_len, seed)
+    if !oversized.ok { return oversized }
     let s: u64 = 0
     loop {
         if s >= corpus.len() { break }
-        let input = truncate_to(corpus.get(s), max_len)
+        let input = corpus.get(s)
         let result = target(input)
         if !result.ok {
             let shrunk = shrink_bytes(input, target)
@@ -202,7 +227,14 @@ pub fn fuzz_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (
     let i: u64 = 0
     loop {
         if i >= cases { break }
-        let base = corpus.get(rng.u64_below(corpus.len()))
+        // Every fourth case recombines two seeds first (crossover),
+        // so header-of-A + body-of-B shapes are reachable; the rest
+        // mutate a single seed as before.
+        let base = if corpus.len() > 1 && i % 4 == 3 {
+            crossover_bytes(mut rng, corpus.get(rng.u64_below(corpus.len())), corpus.get(rng.u64_below(corpus.len())), max_len)
+        } else {
+            corpus.get(rng.u64_below(corpus.len()))
+        }
         let input = mutate_bytes(mut rng, base, max_len)
         let result = target(input)
         if !result.ok {
@@ -219,7 +251,7 @@ pub fn fuzz_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (
 pub fn fuzz_str(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (str) -> Check) -> Check {
     let guard = fuzz_vacuous(seed, cases, max_len, corpus.len())
     if !guard.ok { return guard }
-    fuzz_bytes(seed, cases, max_len, corpus, |data| target(std.text.from_utf8_lossy(data)))
+    fuzz_bytes(seed, cases, max_len, corpus, | data | target(std.text.from_utf8_lossy(data)))
 }
 
 // WAL / torn-write sweep: every truncation prefix of a valid record
@@ -227,6 +259,9 @@ pub fn fuzz_str(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (st
 pub fn truncate_sweep(input: Vec<u8>, target: (Vec<u8>) -> Check) -> Check {
     if input.is_empty() {
         return check_fail("truncate sweep vacuous: empty input has no prefixes to prove")
+    }
+    if input.len() > MAX_GENERATED {
+        return check_fail("truncate sweep input of ${input.len()} bytes exceeds MAX_GENERATED=${MAX_GENERATED}; sweep a representative record, not a whole file")
     }
     let cut: u64 = 0
     loop {
@@ -249,8 +284,19 @@ pub fn fuzz_segments(seed: u64, cases: u64, corpus: Vec<str>, target: (str) -> C
     if cases == 0 {
         return check_fail("fuzz vacuous (seed ${seed}): cases=0 proves nothing")
     }
+    if cases > MAX_CASES {
+        return check_fail("fuzz cases=${cases} exceeds MAX_CASES=${MAX_CASES} (seed ${seed}); split the campaign across seeds instead of hanging the suite")
+    }
     if corpus.is_empty() {
         return check_fail("fuzz vacuous (seed ${seed}): empty corpus")
+    }
+    let si: u64 = 0
+    loop {
+        if si >= corpus.len() { break }
+        if corpus[si].len() > MAX_GENERATED {
+            return check_fail("fuzz corpus seed ${si} is ${corpus[si].len()} bytes, over MAX_GENERATED=${MAX_GENERATED} (seed ${seed})")
+        }
+        si = si + 1
     }
     let s: u64 = 0
     loop {
@@ -344,9 +390,395 @@ pub fn mutate_segments(mut rng: Rng, input: str) -> str {
         if !seg.is_empty() {
             let pos = rng.u64_below(seg.len())
             if (seg.byte(pos) & 192) == 128 { return input.clone() }
-            parts[at] = "${seg[0..pos]}A${seg[pos + 1..seg.len()]}"
+            // Replace the whole character at pos: slicing at
+            // pos + 1 panics inside a multi-byte character when
+            // pos is its lead byte.
+            let end = pos + 1
+            loop {
+                if end >= seg.len() { break }
+                if (seg.byte(end) & 192) != 128 { break }
+                end = end + 1
+            }
+            parts[at] = "${seg[0..pos]}A${seg[end..seg.len()]}"
         }
         return std.text.join(parts, ".")
     }
     "${input}."
+}
+
+// ---------- checked-in corpus: hex lines ----------
+//
+// A corpus that lives only inside a test body cannot grow by pasting
+// a counterexample back in. The hex-lines format is that paste path:
+// one seed per line as `hex:<lowercase hex>` (exactly the spelling a
+// fuzz failure message prints), `#` comments and blank lines ignored,
+// an empty seed is a bare `hex:` line. Packages check the text in as
+// a string constant (or a fixture file their own loader reads) and
+// parse it here; parsing is all-or-nothing, so a typo can never
+// silently drop a historical crash input and turn the corpus into a
+// smaller, greener lie. A text with no seeds at all fails as vacuous.
+
+pub struct CorpusParse {
+    pub corpus: Corpus
+    pub check: Check
+}
+
+fn trim_ascii(text: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= text.len() { break }
+        let b = text.byte(start)
+        if b != 32 && b != 9 && b != 13 { break }
+        start = start + 1
+    }
+    let end = text.len()
+    loop {
+        if end <= start { break }
+        let b = text.byte(end - 1)
+        if b != 32 && b != 9 && b != 13 { break }
+        end = end - 1
+    }
+    text[start..end].clone()
+}
+
+fn hex_value(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_u64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_u64() }
+    16
+}
+
+// Validate then decode; on any error nothing is added.
+fn decode_hex(text: str) -> CorpusParse {
+    let body = trim_ascii(text)
+    let digits = if body.starts_with("hex:") {
+        body[4..body.len()].clone()
+    } else {
+        body.clone()
+    }
+    if digits.len() > MAX_GENERATED * 2 {
+        return CorpusParse {
+            corpus: Corpus.new(),
+            check: check_fail("hex corpus: seed over MAX_GENERATED=${MAX_GENERATED} bytes")
+        }
+    }
+    if digits.len() % 2 != 0 {
+        return CorpusParse {
+            corpus: Corpus.new(),
+            check: check_fail("hex corpus: odd digit count ${digits.len()} in \"${escape_str(text)}\"")
+        }
+    }
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= digits.len() { break }
+        let hi = hex_value(digits.byte(i))
+        let lo = hex_value(digits.byte(i + 1))
+        if hi > 15 || lo > 15 {
+            return CorpusParse {
+                corpus: Corpus.new(),
+                check: check_fail("hex corpus: non-hex digit at offset ${i} in \"${escape_str(text)}\"")
+            }
+        }
+        bytes.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    let corpus = Corpus.new()
+    corpus.add(bytes)
+    CorpusParse { corpus: corpus, check: check_pass() }
+}
+
+// Add one seed spelled as hex (with or without the `hex:` prefix a
+// failure message prints). Returns a failing Check and adds nothing
+// when the spelling is invalid.
+pub fn Corpus.add_hex(mut c: Corpus, hex: str) -> Check {
+    let parsed = decode_hex(hex)
+    if !parsed.check.ok { return parsed.check.clone() }
+    c.add(parsed.corpus.get(0))
+    check_pass()
+}
+
+// Serialize for check-in: one `hex:...` line per seed, in order, so
+// `parse_hex_corpus(corpus.to_hex_lines())` round-trips exactly,
+// including empty seeds. An empty corpus serializes to "" and
+// parsing that back fails as vacuous (see below), never as a
+// silently empty regression set.
+pub fn Corpus.to_hex_lines(c: Corpus) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= c.len() { break }
+        out = "${out}hex:${bytes_hex(c.get(i))}\n"
+        i = i + 1
+    }
+    out
+}
+
+pub fn parse_hex_corpus(text: str) -> CorpusParse {
+    let corpus = Corpus.new()
+    let line_no: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > text.len() { break }
+        if i == text.len() || text.byte(i) == 10 {
+            let line = trim_ascii(text[start..i].clone())
+            if !line.is_empty() && !line.starts_with("#") {
+                let parsed = decode_hex(line)
+                if !parsed.check.ok {
+                    return CorpusParse {
+                        corpus: Corpus.new(),
+                        check: check_fail("hex corpus line ${line_no}: ${parsed.check.message}")
+                    }
+                }
+                corpus.add(parsed.corpus.get(0))
+            }
+            line_no = line_no + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if corpus.is_empty() {
+        return CorpusParse {
+            corpus: Corpus.new(),
+            check: check_fail("hex corpus vacuous: no seeds (only blanks/comments prove nothing)")
+        }
+    }
+    CorpusParse { corpus: corpus, check: check_pass() }
+}
+
+// Add only if not already present (byte-for-byte); returns true when
+// the seed was new. Loading a checked-in corpus plus hand-written
+// seeds should not waste fuzz cases on duplicates.
+pub fn Corpus.add_unique(mut c: Corpus, seed: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= c.seeds.len() { break }
+        let existing = c.seeds[i]
+        if existing.len() == seed.len() {
+            let same = true
+            let j: u64 = 0
+            loop {
+                if j >= seed.len() { break }
+                if existing[j] != seed[j] { same = false }
+                j = j + 1
+            }
+            if same { return false }
+        }
+        i = i + 1
+    }
+    c.add(seed)
+    true
+}
+
+pub fn Corpus.total_bytes(c: Corpus) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= c.seeds.len() { break }
+        total = total + c.seeds[i].len()
+        i = i + 1
+    }
+    total
+}
+
+// ---------- crossover: recombine two seeds ----------
+//
+// Single-seed mutation can never put seed A's header in front of
+// seed B's body. Crossover splices a prefix of `a` to a suffix of
+// `b` at seeded cut points, bounded by max_len. fuzz_bytes uses it
+// for every fourth generated case when the corpus has 2+ seeds.
+pub fn crossover_bytes(mut rng: Rng, a: Vec<u8>, b: Vec<u8>, max_len: u64) -> Vec<u8> {
+    let cut_a = rng.u64_below(a.len() + 1)
+    let cut_b = rng.u64_below(b.len() + 1)
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= cut_a { break }
+        out.push(a[i])
+        i = i + 1
+    }
+    let j = cut_b
+    loop {
+        if j >= b.len() { break }
+        out.push(b[j])
+        j = j + 1
+    }
+    truncate_to(out, max_len)
+}
+
+// ---------- line-oriented fuzz (headers / config / mail / i18n) ----------
+//
+// Byte mutation rarely produces the structural faults line parsers
+// actually mishandle: a dropped or duplicated header line, swapped
+// order, a separator that stops being a separator, CRLF/LF mixing, a
+// missing final newline, one absurdly long line. fuzz_lines mutates
+// at line granularity over text seeds; the target invariant (never
+// accept a header without a colon, never let a duplicate override,
+// ...) lives in the target's Check, as with fuzz_bytes.
+
+fn split_lines(text: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == 10 {
+            let end = if i > start && text.byte(i - 1) == 13 { i - 1 } else { i }
+            lines.push(text[start..end].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < text.len() {
+        lines.push(text[start..text.len()].clone())
+    }
+    lines
+}
+
+fn truncate_str_bytes(text: str, max_len: u64) -> str {
+    if text.len() <= max_len { return text.clone() }
+    let end = max_len
+    loop {
+        if end == 0 || (text.byte(end) & 192) != 128 { break }
+        end = end - 1
+    }
+    text[0..end].clone()
+}
+
+fn insert_line(lines: Vec<str>, at: u64, value: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        if i == at { out.push(value.clone()) }
+        out.push(lines[i].clone())
+        i = i + 1
+    }
+    if at >= lines.len() { out.push(value.clone()) }
+    out
+}
+
+pub fn mutate_lines(mut rng: Rng, input: str, max_len: u64) -> str {
+    let lines = split_lines(input)
+    if lines.is_empty() { lines.push("".clone()) }
+    let op = rng.u64_below(10)
+    let joined = if op == 0 && lines.len() > 1 {
+        let kept = Vec.new<str>()
+        let drop = rng.u64_below(lines.len())
+        let i: u64 = 0
+        loop {
+            if i >= lines.len() { break }
+            if i != drop { kept.push(lines[i].clone()) }
+            i = i + 1
+        }
+        "${std.text.join(kept, "\n")}\n"
+    } else if op == 1 {
+        let at = rng.u64_below(lines.len())
+        lines = insert_line(lines, at, lines[at].clone())
+        "${std.text.join(lines, "\n")}\n"
+    } else if op == 2 && lines.len() > 1 {
+        let a = rng.u64_below(lines.len())
+        let b = rng.u64_below(lines.len())
+        let tmp = lines[a].clone()
+        lines[a] = lines[b].clone()
+        lines[b] = tmp
+        "${std.text.join(lines, "\n")}\n"
+    } else if op == 3 {
+        lines[rng.u64_below(lines.len())] = "".clone()
+        "${std.text.join(lines, "\n")}\n"
+    } else if op == 4 {
+        // Separator stops being a separator (or a space sneaks in
+        // before it: the classic header-smuggling shape).
+        let at = rng.u64_below(lines.len())
+        let line = lines[at]
+        if line.contains(":") {
+            lines[at] = if rng.bool() {
+                line.replace(":", " ")
+            } else {
+                line.replace(":", " :")
+            }
+        } else if line.contains("=") {
+            lines[at] = line.replace("=", " ")
+        } else {
+            lines[at] = "${line} : injected"
+        }
+        "${std.text.join(lines, "\n")}\n"
+    } else if op == 5 {
+        // One absurdly long line (bounded by max_len after joining).
+        let long = "".clone()
+        let n = 64 + rng.u64_below(256)
+        let i: u64 = 0
+        loop {
+            if i >= n { break }
+            long = "${long}A"
+            i = i + 1
+        }
+        lines = insert_line(lines, rng.u64_below(lines.len() + 1), long)
+        "${std.text.join(lines, "\n")}\n"
+    } else if op == 6 {
+        // CRLF/LF mixing.
+        "${std.text.join(lines, "\r\n")}\n"
+    } else if op == 7 {
+        // Missing final newline, or a truncated last line.
+        let whole = std.text.join(lines, "\n")
+        if rng.bool() || whole.is_empty() {
+            whole.clone()
+        } else {
+            truncate_str_bytes(whole, whole.len() - 1 - rng.u64_below(whole.len()))
+        }
+    } else if op == 8 {
+        // Whole document duplicated (double headers / double config).
+        "${input}${input}"
+    } else {
+        // Leading whitespace on a line: continuation-line confusion.
+        let at = rng.u64_below(lines.len())
+        lines[at] = if rng.bool() { " ${lines[at]}" } else { "\t${lines[at]}" }
+        "${std.text.join(lines, "\n")}\n"
+    }
+    truncate_str_bytes(joined, max_len)
+}
+
+pub fn fuzz_lines(
+    seed: u64,
+    cases: u64,
+    max_len: u64,
+    corpus: Vec<str>,
+    target: (str) -> Check
+) -> Check {
+    let guard = fuzz_vacuous(seed, cases, max_len, corpus.len())
+    if !guard.ok { return guard }
+    let si: u64 = 0
+    loop {
+        if si >= corpus.len() { break }
+        if corpus[si].len() > max_len {
+            return check_fail("fuzz corpus seed ${si} is ${corpus[si].len()} bytes, over max_len=${max_len} (seed ${seed}); raise max_len or split the seed instead of silently truncating a regression input")
+        }
+        si = si + 1
+    }
+    let s: u64 = 0
+    loop {
+        if s >= corpus.len() { break }
+        let input = corpus[s].clone()
+        let result = target(input)
+        if !result.ok {
+            let shrunk = shrink_str(input, target)
+            return check_fail("fuzz failed (seed ${seed}, corpus seed ${s}): counterexample \"${escape_str(shrunk)}\" (seed input \"${escape_str(input)}\"): ${result.message}")
+        }
+        s = s + 1
+    }
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let base = corpus[rng.u64_below(corpus.len())]
+        let input = mutate_lines(mut rng, base, max_len)
+        let result = target(input)
+        if !result.ok {
+            let shrunk = shrink_str(input, target)
+            return check_fail("fuzz failed (seed ${seed}, case ${i}): counterexample \"${escape_str(shrunk)}\" (generated \"${escape_str(input)}\"): ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
 }

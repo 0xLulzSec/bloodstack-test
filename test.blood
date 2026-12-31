@@ -86,7 +86,16 @@ pub fn expect_eq_bool(actual: bool, expected: bool, label: str) -> Check {
     if actual == expected { check_pass() } else { check_fail("${label}: expected ${expected}, got ${actual}") }
 }
 
+fn finite_f64(value: f64) -> bool {
+    value == value && value != 1.0 / 0.0 && value != -1.0 / 0.0
+}
+
 pub fn expect_near(actual: f64, expected: f64, tolerance: f64, label: str) -> Check {
+    // An infinite/NaN tolerance (or value) would pass anything or
+    // nothing unpredictably; reject it as a vacuous assertion.
+    if !finite_f64(actual) || !finite_f64(expected) || !finite_f64(tolerance) || tolerance < 0.0 {
+        return check_fail("${label}: expect_near needs finite values and a finite, non-negative tolerance, got actual=${actual} expected=${expected} tolerance=${tolerance}")
+    }
     let diff = if actual > expected { actual - expected } else { expected - actual }
     if diff <= tolerance {
         check_pass()
@@ -120,6 +129,9 @@ pub fn expect_in_range_i64(actual: i64, lo: i64, hi: i64, label: str) -> Check {
 }
 
 pub fn expect_contains(haystack: str, needle: str, label: str) -> Check {
+    if needle.is_empty() {
+        return check_fail("${label}: empty needle is vacuous (every string contains it)")
+    }
     if haystack.contains(needle) {
         check_pass()
     } else {
@@ -128,6 +140,9 @@ pub fn expect_contains(haystack: str, needle: str, label: str) -> Check {
 }
 
 pub fn expect_not_contains(haystack: str, needle: str, label: str) -> Check {
+    if needle.is_empty() {
+        return check_fail("${label}: empty needle is vacuous (every string contains it)")
+    }
     if !haystack.contains(needle) {
         check_pass()
     } else {
@@ -136,9 +151,15 @@ pub fn expect_not_contains(haystack: str, needle: str, label: str) -> Check {
 }
 
 pub fn expect_contains_all(haystack: str, needles: Vec<str>, label: str) -> Check {
+    if needles.is_empty() {
+        return check_fail("${label}: no needles supplied (vacuous)")
+    }
     let i: u64 = 0
     loop {
         if i >= needles.len() { break }
+        if needles[i].is_empty() {
+            return check_fail("${label}: empty needle is vacuous (every string contains it)")
+        }
         if !haystack.contains(needles[i]) {
             return check_fail("${label}: expected \"${haystack}\" to contain \"${needles[i]}\"")
         }
@@ -148,6 +169,9 @@ pub fn expect_contains_all(haystack: str, needles: Vec<str>, label: str) -> Chec
 }
 
 pub fn expect_starts_with(value: str, prefix: str, label: str) -> Check {
+    if prefix.is_empty() {
+        return check_fail("${label}: empty prefix is vacuous (every string starts with it)")
+    }
     if value.starts_with(prefix) {
         check_pass()
     } else {
@@ -156,6 +180,9 @@ pub fn expect_starts_with(value: str, prefix: str, label: str) -> Check {
 }
 
 pub fn expect_ends_with(value: str, suffix: str, label: str) -> Check {
+    if suffix.is_empty() {
+        return check_fail("${label}: empty suffix is vacuous (every string ends with it)")
+    }
     if value.ends_with(suffix) {
         check_pass()
     } else {
@@ -241,13 +268,19 @@ pub fn expect_err<T, E>(value: Result<T, E>, label: str) -> Check {
 
 pub struct Suite {
     pub name: str
-    pub passed: u64
-    pub failed: u64
-    pub skipped: u64
-    pub filtered: u64
-    pub log: Vec<str>
-    prefix: str
-    filter: str
+    // Verdict state is private: outside this namespace it can only be
+    // read through the *_count() getters, never rewritten to turn a
+    // red run green after the fact.
+    priv passed: u64
+    priv failed: u64
+    priv skipped: u64
+    priv filtered: u64
+    priv log: Vec<str>
+    priv groups: Vec<str>
+    priv filter: str
+    priv filter_set: bool
+    priv started: bool
+    priv seen: Vec<str>
 }
 
 pub fn Suite.new(name: str) -> Suite {
@@ -258,89 +291,211 @@ pub fn Suite.new(name: str) -> Suite {
         skipped: 0,
         filtered: 0,
         log: Vec.new<str>(),
-        prefix: "".clone(),
+        groups: Vec.new<str>(),
         filter: "".clone(),
+        filter_set: false,
+        started: false,
+        seen: Vec.new<str>(),
     }
+}
+
+// Flatten a string to one physical line for logs/reports: newline,
+// carriage return, tab and other control bytes become visible
+// escapes, so a case/group/suite name or a failure message carrying
+// "\nok forged" (or a fake summary line) cannot forge report lines
+// that a grep-based CI gate would read as a verdict. The Check
+// message itself is unchanged; only the suite log/report is flat.
+fn one_line(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 10 {
+            buf.push_str("\\n")
+        } else if b == 13 {
+            buf.push_str("\\r")
+        } else if b == 9 {
+            buf.push_str("\\t")
+        } else if b < 32 || b == 127 {
+            buf.push_str("\\u00")
+            buf.push_str(hex_digit(b.to_u64() >> 4))
+            buf.push_str(hex_digit(b.to_u64() & 15))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn Suite.passed_count(s: Suite) -> u64 { s.passed }
+pub fn Suite.failed_count(s: Suite) -> u64 { s.failed }
+pub fn Suite.skipped_count(s: Suite) -> u64 { s.skipped }
+pub fn Suite.filtered_count(s: Suite) -> u64 { s.filtered }
+pub fn Suite.log_lines(s: Suite) -> Vec<str> { s.log.clone() }
+
+fn Suite.violate(mut s: Suite, message: str) {
+    s.failed = s.failed + 1
+    s.log.push("FAIL ${one_line(message)}")
 }
 
 // Only cases whose full name contains `needle` run; the rest count as
-// filtered. An empty needle runs everything.
+// filtered. The filter must be declared exactly once, before any
+// case/skip, with a non-empty needle: a late, repeated, or empty
+// filter (e.g. an unset CI variable) is a recorded failure, not a
+// silent way to run a different set of tests than the report implies.
 pub fn Suite.only(mut s: Suite, needle: str) {
+    if s.started {
+        s.violate("suite filter declared after cases already ran (filter must come first)")
+        return
+    }
+    if s.filter_set {
+        s.violate("suite filter declared twice (second filter ignored)")
+        return
+    }
+    if needle.is_empty() {
+        s.violate("suite filter is empty (vacuous filter; omit only() to run everything)")
+        return
+    }
     s.filter = needle.clone()
+    s.filter_set = true
 }
 
 pub fn Suite.group(mut s: Suite, name: str) {
-    if s.prefix.is_empty() {
-        s.prefix = name.clone()
-    } else {
-        s.prefix = "${s.prefix} > ${name}"
+    if name.trim().is_empty() {
+        // Recorded failure, but still pushed so end_group() stays
+        // balanced and does not add a second, misleading failure.
+        s.violate("group name is empty (a group must identify its cases)")
     }
+    s.groups.push(name.clone())
 }
 
 pub fn Suite.end_group(mut s: Suite) {
-    let cut = last_index_of(s.prefix, " > ")
-    if cut is .Some(i) {
-        s.prefix = s.prefix[0..i].clone()
-    } else {
-        s.prefix = "".clone()
+    if s.groups.is_empty() {
+        s.violate("end_group() without a matching group()")
+        return
     }
-}
-
-fn last_index_of(haystack: str, needle: str) -> Option<u64> {
-    let found: Option<u64> = .None
-    let from: u64 = 0
-    loop {
-        let r = try haystack.find_from(needle, from)
-        let idx = r.ok()
-        if idx is .None { break }
-        found = idx
-        from = (idx ?? 0) + 1
-    }
-    found
+    let drop = s.groups.pop() ?? ""
+    let _ = drop
 }
 
 fn Suite.full_name(s: Suite, name: str) -> str {
-    if s.prefix.is_empty() { name.clone() } else { "${s.prefix} > ${name}" }
+    if s.groups.is_empty() {
+        name.clone()
+    } else {
+        "${std.text.join(s.groups, " > ")} > ${name}"
+    }
+}
+
+fn Suite.filtered_out(s: Suite, full: str) -> bool {
+    s.filter_set && !full.contains(s.filter)
+}
+
+// A full case name may be declared once. Re-declaring it (a retry
+// that could dilute or contradict the first verdict in the report)
+// is a failure and the body does not run again.
+fn Suite.claim_name(mut s: Suite, full: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.seen.len() { break }
+        if s.seen[i] == full {
+            s.violate("${full}: duplicate case name (already declared in this suite)")
+            return false
+        }
+        i = i + 1
+    }
+    s.seen.push(full.clone())
+    true
 }
 
 pub fn Suite.case(mut s: Suite, name: str, body: () -> Check) {
+    s.started = true
+    if name.trim().is_empty() {
+        s.violate("case name is empty (a case must identify what it proves)")
+        return
+    }
     let full = s.full_name(name)
-    if !s.filter.is_empty() && !full.contains(s.filter) {
+    if s.filtered_out(full) {
         s.filtered = s.filtered + 1
         return
     }
+    if !s.claim_name(full) { return }
     let result = body()
     if result.ok {
         s.passed = s.passed + 1
-        s.log.push("ok ${full}")
+        s.log.push("ok ${one_line(full)}")
     } else {
         s.failed = s.failed + 1
-        s.log.push("FAIL ${full}: ${result.message}")
+        s.log.push("FAIL ${one_line(full)}: ${one_line(result.message)}")
     }
 }
 
 pub fn Suite.skip(mut s: Suite, name: str, reason: str) {
+    s.started = true
+    if name.trim().is_empty() {
+        s.violate("skip name is empty (a skip must identify what it skips)")
+        return
+    }
     let full = s.full_name(name)
+    if s.filtered_out(full) {
+        s.filtered = s.filtered + 1
+        return
+    }
+    if !s.claim_name(full) { return }
     s.skipped = s.skipped + 1
-    s.log.push("skip ${full}: ${reason}")
+    s.log.push("skip ${one_line(full)}: ${one_line(reason)}")
 }
 
 // Anti-vacuum: a suite with no passing case (empty, all skipped, or
-// all filtered out) is not ok and does not exit 0.
-pub fn Suite.ok(s: Suite) -> bool { s.passed > 0 && s.failed == 0 }
+// all filtered out) is not ok and does not exit 0. An unclosed group
+// is not ok either: later cases would silently inherit its prefix.
+pub fn Suite.ok(s: Suite) -> bool {
+    !s.name.trim().is_empty() && s.passed > 0 && s.failed == 0 && s.groups.is_empty()
+}
+
+// Strict verdict for CI gates: green means every declared case ran
+// and passed -- nothing skipped, nothing filtered out.
+pub fn Suite.ok_strict(s: Suite) -> bool {
+    s.ok() && s.skipped == 0 && s.filtered == 0
+}
 
 pub fn Suite.total(s: Suite) -> u64 { s.passed + s.failed + s.skipped }
 
 pub fn Suite.exit_code(s: Suite) -> u64 { if s.ok() { 0 } else { 1 } }
 
+pub fn Suite.exit_code_strict(s: Suite) -> u64 { if s.ok_strict() { 0 } else { 1 } }
+
+// Clear all verdict state, filter, groups and declared names so a
+// suite object reused for a second run cannot leak the first run's
+// verdicts into it. Prefer a fresh Suite per run.
+pub fn Suite.reset(mut s: Suite) {
+    s.passed = 0
+    s.failed = 0
+    s.skipped = 0
+    s.filtered = 0
+    s.log = Vec.new<str>()
+    s.groups = Vec.new<str>()
+    s.filter = "".clone()
+    s.filter_set = false
+    s.started = false
+    s.seen = Vec.new<str>()
+}
+
 pub fn Suite.report(s: Suite) -> str {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("# ${s.name}\n")
+    buf.push_str("# ${one_line(s.name)}\n")
+    if s.name.trim().is_empty() {
+        buf.push_str("FAIL suite name is empty (a suite must identify its run)\n")
+    }
     let i: u64 = 0
     loop {
         if i >= s.log.len() { break }
         buf.push_str("${s.log[i]}\n")
         i = i + 1
+    }
+    if !s.groups.is_empty() {
+        buf.push_str("FAIL unclosed group(s): ${one_line(std.text.join(s.groups, " > "))}\n")
     }
     buf.push_str("${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped, ${s.filtered} filtered\n")
     buf.to_str() ?? ""
@@ -353,13 +508,15 @@ pub fn Suite.report(s: Suite) -> str {
 // (no captures), which keeps fixtures cheap to share across suites.
 pub struct Fixture<T> {
     pub value: T
-    pub resets: u64
-    factory: fn() -> T
+    priv resets: u64
+    priv factory: fn () -> T
 }
 
-pub fn Fixture.new<T>(factory: fn() -> T) -> Fixture<T> {
+pub fn Fixture.new<T>(factory: fn () -> T) -> Fixture<T> {
     Fixture<T> { value: factory(), resets: 0, factory: factory }
 }
+
+pub fn Fixture.resets_count<T>(f: Fixture<T>) -> u64 { f.resets }
 
 pub fn Fixture.reset<T>(mut f: Fixture<T>) {
     let make = f.factory
@@ -369,17 +526,29 @@ pub fn Fixture.reset<T>(mut f: Fixture<T>) {
 
 // Named string fixtures: seed data, canned payloads, expected documents.
 pub struct Fixtures {
-    values: Map<str, str>
-    order: Vec<str>
+    priv values: Map<str, str>
+    priv order: Vec<str>
 }
 
 pub fn Fixtures.new() -> Fixtures {
     Fixtures { values: Map.new<str, str>(), order: Vec.new<str>() }
 }
 
-pub fn Fixtures.set(mut f: Fixtures, name: str, value: str) {
-    if !f.values.contains(name) { f.order.push(name.clone()) }
+// Seeding a name that already holds a different value is a failure
+// and keeps the first value: one test must not silently re-seed
+// another test's fixture. Re-setting the identical value is fine.
+pub fn Fixtures.set(mut f: Fixtures, name: str, value: str) -> Check {
+    if name.trim().is_empty() {
+        return check_fail("fixture name is empty (a fixture must be identifiable)")
+    }
+    let existing = f.values.lookup(name)
+    if existing is .Some(old) {
+        if old == value { return check_pass() }
+        return check_fail("fixture \"${name}\" already set to a different value (overwrite refused)")
+    }
+    f.order.push(name.clone())
     f.values.insert(name.clone(), value.clone())
+    check_pass()
 }
 
 pub fn Fixtures.get(f: Fixtures, name: str) -> Option<str> {
@@ -401,7 +570,7 @@ pub fn Fixtures.len(f: Fixtures) -> u64 { f.order.len() }
 // Deterministic unique values for tests that need fresh ids, names or
 // addresses without randomness: user-1, user-2, ... per prefix.
 pub struct Factory {
-    counters: Map<str, u64>
+    priv counters: Map<str, u64>
 }
 
 pub fn Factory.new() -> Factory {
