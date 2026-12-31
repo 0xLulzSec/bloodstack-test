@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 - Audit fix: `mutate_segments` replaces a whole UTF-8 character
   instead of slicing at `pos + 1` inside a multi-byte character.
   (Full-width i64 shrinker, empty-sequence `Mock.dispatch`, and
@@ -109,8 +111,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - Assertions returning composable `Check` values, and a `Suite` runner
@@ -129,5 +129,11 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   header, body and flat-JSON assertions.
 - Coverage recording and reporting model: line and branch counts,
   uncovered lines, merging, a percent gate, and text/JSON reports.
+
+### Known limitations
+
+- The HTTP client and coverage support are models: coverage records
+  and reports hits the caller feeds in and does not instrument code,
+  so a percent is only as honest as those hits.
 
 Tested with Blood toolchain 0.0.28.
