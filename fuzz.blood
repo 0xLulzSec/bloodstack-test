@@ -1,0 +1,352 @@
+namespace bloodstack_test
+
+// Deterministic fuzz harness: seeded corpus mutation for parsers and
+// other byte/text consumers.
+//
+// A target is any (Vec<u8>) -> Check or (str) -> Check: return
+// check_pass() when the input is handled cleanly (accepted correctly
+// or rejected with an error) and check_fail(...) when an invariant
+// breaks (invalid input accepted, length field trusted, ...). A
+// panic/hang in the target still kills the process, so run fuzz
+// targets in their own test/process with a timeout in CI; this
+// harness guarantees determinism, bounded input size, corpus seeding,
+// shrinking, and replayable counterexamples (seed + case + hex).
+//
+// Anti-vacuum: cases == 0, an empty corpus, or max_len == 0 fail
+// instead of passing. Parser-specific corpora (JWT segments, MIME
+// boundaries, WAL records, ...) belong to the owning package; seed
+// them here and every historical crash case becomes a regression
+// input by adding it to the corpus.
+
+pub struct Corpus {
+    seeds: Vec<Vec<u8>>
+}
+
+pub fn Corpus.new() -> Corpus {
+    Corpus { seeds: Vec.new<Vec<u8>>() }
+}
+
+pub fn Corpus.add(mut c: Corpus, seed: Vec<u8>) {
+    c.seeds.push(seed.clone())
+}
+
+pub fn Corpus.add_str(mut c: Corpus, seed: str) {
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= seed.len() { break }
+        bytes.push(seed.byte(i))
+        i = i + 1
+    }
+    c.seeds.push(bytes)
+}
+
+pub fn Corpus.len(c: Corpus) -> u64 { c.seeds.len() }
+
+pub fn Corpus.is_empty(c: Corpus) -> bool { c.seeds.is_empty() }
+
+pub fn Corpus.get(c: Corpus, index: u64) -> Vec<u8> {
+    if c.seeds.is_empty() { return Vec.new<u8>() }
+    c.seeds[index % c.seeds.len()].clone()
+}
+
+fn interesting_byte(mut rng: Rng) -> u8 {
+    let table = Vec.new<u8>()
+    table.push(0)
+    table.push(1)
+    table.push(9)
+    table.push(10)
+    table.push(13)
+    table.push(32)
+    table.push(34)
+    table.push(39)
+    table.push(46)
+    table.push(58)
+    table.push(61)
+    table.push(92)
+    table.push(123)
+    table.push(125)
+    table.push(127)
+    table.push(128)
+    table.push(255)
+    table[rng.u64_below(table.len())]
+}
+
+fn truncate_to(data: Vec<u8>, max_len: u64) -> Vec<u8> {
+    if data.len() <= max_len { return data.clone() }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= max_len { break }
+        out.push(data[i])
+        i = i + 1
+    }
+    out
+}
+
+// One mutated copy of `input`, never longer than max_len. Operators:
+// bit flip, interesting-byte overwrite, truncate, extend, delete
+// chunk, duplicate chunk, splice own chunk elsewhere, corrupt a
+// 4-byte length field (0xFFFFFFFF / huge big-endian), repeat a byte
+// run (nesting/depth pressure), and swap two bytes.
+pub fn mutate_bytes(mut rng: Rng, input: Vec<u8>, max_len: u64) -> Vec<u8> {
+    let data = truncate_to(input, max_len)
+    let rounds = 1 + rng.u64_below(4)
+    let round: u64 = 0
+    loop {
+        if round >= rounds { break }
+        round = round + 1
+        let op = rng.u64_below(10)
+        if op == 0 && !data.is_empty() {
+            let at = rng.u64_below(data.len())
+            data[at] = data[at] ^ (1u64 << rng.u64_below(8)).to_u8()
+        } else if op == 1 && !data.is_empty() {
+            data[rng.u64_below(data.len())] = interesting_byte(mut rng)
+        } else if op == 2 && !data.is_empty() {
+            data = truncate_to(data, rng.u64_below(data.len()))
+        } else if op == 3 {
+            let extra = rng.bytes(16)
+            let i: u64 = 0
+            loop {
+                if i >= extra.len() { break }
+                data.push(extra[i])
+                i = i + 1
+            }
+        } else if op == 4 && data.len() > 1 {
+            let start = rng.u64_below(data.len())
+            let span = 1 + rng.u64_below(data.len() - start)
+            let kept = Vec.new<u8>()
+            let i: u64 = 0
+            loop {
+                if i >= data.len() { break }
+                if i < start || i >= start + span { kept.push(data[i]) }
+                i = i + 1
+            }
+            data = kept
+        } else if op == 5 && !data.is_empty() {
+            let start = rng.u64_below(data.len())
+            let span = 1 + rng.u64_below(data.len() - start)
+            let i: u64 = 0
+            loop {
+                if i >= span { break }
+                data.push(data[start + i])
+                i = i + 1
+            }
+        } else if op == 6 && data.len() > 2 {
+            let from = rng.u64_below(data.len())
+            let to = rng.u64_below(data.len())
+            let span = 1 + rng.u64_below(8)
+            let i: u64 = 0
+            loop {
+                if i >= span || from + i >= data.len() || to + i >= data.len() { break }
+                data[to + i] = data[from + i]
+                i = i + 1
+            }
+        } else if op == 7 && data.len() >= 4 {
+            let at = rng.u64_below(data.len() - 3)
+            data[at] = 255
+            data[at + 1] = 255
+            data[at + 2] = 255
+            data[at + 3] = 255
+        } else if op == 8 {
+            let byte = interesting_byte(mut rng)
+            let run = 1 + rng.u64_below(64)
+            let i: u64 = 0
+            loop {
+                if i >= run { break }
+                data.push(byte)
+                i = i + 1
+            }
+        } else if op == 9 && data.len() > 1 {
+            let a = rng.u64_below(data.len())
+            let b = rng.u64_below(data.len())
+            let tmp = data[a]
+            data[a] = data[b]
+            data[b] = tmp
+        }
+        data = truncate_to(data, max_len)
+    }
+    data
+}
+
+fn fuzz_vacuous(seed: u64, cases: u64, max_len: u64, corpus_len: u64) -> Check {
+    if cases == 0 {
+        return check_fail("fuzz vacuous (seed ${seed}): cases=0 proves nothing")
+    }
+    if corpus_len == 0 {
+        return check_fail("fuzz vacuous (seed ${seed}): empty corpus, seed it with valid and historical crash inputs")
+    }
+    if max_len == 0 {
+        return check_fail("fuzz vacuous (seed ${seed}): max_len=0 generates only empty inputs")
+    }
+    check_pass()
+}
+
+// Run every corpus seed verbatim first (regression inputs must be
+// exercised exactly), then `cases` seeded mutations.
+pub fn fuzz_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (Vec<u8>) -> Check) -> Check {
+    let guard = fuzz_vacuous(seed, cases, max_len, corpus.len())
+    if !guard.ok { return guard }
+    let s: u64 = 0
+    loop {
+        if s >= corpus.len() { break }
+        let input = truncate_to(corpus.get(s), max_len)
+        let result = target(input)
+        if !result.ok {
+            let shrunk = shrink_bytes(input, target)
+            return check_fail("fuzz failed (seed ${seed}, corpus seed ${s}): counterexample hex:${bytes_hex(shrunk)} (seed input hex:${bytes_hex(input)}): ${result.message}")
+        }
+        s = s + 1
+    }
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let base = corpus.get(rng.u64_below(corpus.len()))
+        let input = mutate_bytes(mut rng, base, max_len)
+        let result = target(input)
+        if !result.ok {
+            let shrunk = shrink_bytes(input, target)
+            return check_fail("fuzz failed (seed ${seed}, case ${i}): counterexample hex:${bytes_hex(shrunk)} (generated hex:${bytes_hex(input)}): ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+// Text-target variant: mutations are decoded lossily, so the target
+// always receives a valid string.
+pub fn fuzz_str(seed: u64, cases: u64, max_len: u64, corpus: Corpus, target: (str) -> Check) -> Check {
+    let guard = fuzz_vacuous(seed, cases, max_len, corpus.len())
+    if !guard.ok { return guard }
+    fuzz_bytes(seed, cases, max_len, corpus, |data| target(std.text.from_utf8_lossy(data)))
+}
+
+// WAL / torn-write sweep: every truncation prefix of a valid record
+// must be handled cleanly. An empty record proves nothing.
+pub fn truncate_sweep(input: Vec<u8>, target: (Vec<u8>) -> Check) -> Check {
+    if input.is_empty() {
+        return check_fail("truncate sweep vacuous: empty input has no prefixes to prove")
+    }
+    let cut: u64 = 0
+    loop {
+        if cut > input.len() { break }
+        let prefix = truncate_to(input, cut)
+        let result = target(prefix)
+        if !result.ok {
+            return check_fail("truncate sweep failed at prefix ${cut}/${input.len()}: counterexample hex:${bytes_hex(prefix)}: ${result.message}")
+        }
+        cut = cut + 1
+    }
+    check_pass()
+}
+
+// Segmented-token fuzz (JWT-shaped a.b.c inputs): drop, duplicate,
+// swap, empty, or corrupt a segment; inject alg-confusion and padding
+// tricks. The target decides acceptance; the invariant (never accept
+// an invalid signature, ...) lives in the target's Check.
+pub fn fuzz_segments(seed: u64, cases: u64, corpus: Vec<str>, target: (str) -> Check) -> Check {
+    if cases == 0 {
+        return check_fail("fuzz vacuous (seed ${seed}): cases=0 proves nothing")
+    }
+    if corpus.is_empty() {
+        return check_fail("fuzz vacuous (seed ${seed}): empty corpus")
+    }
+    let s: u64 = 0
+    loop {
+        if s >= corpus.len() { break }
+        let result = target(corpus[s])
+        if !result.ok {
+            return check_fail("fuzz failed (seed ${seed}, corpus seed ${s}): counterexample \"${escape_str(corpus[s])}\": ${result.message}")
+        }
+        s = s + 1
+    }
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let base = corpus[rng.u64_below(corpus.len())]
+        let input = mutate_segments(mut rng, base)
+        let result = target(input)
+        if !result.ok {
+            return check_fail("fuzz failed (seed ${seed}, case ${i}): counterexample \"${escape_str(input)}\" (generated from \"${escape_str(base)}\"): ${result.message}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+fn split_segments(text: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == 46 {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    parts.push(text[start..text.len()].clone())
+    parts
+}
+
+pub fn mutate_segments(mut rng: Rng, input: str) -> str {
+    let parts = split_segments(input)
+    let op = rng.u64_below(8)
+    if op == 0 && parts.len() > 1 {
+        let kept = Vec.new<str>()
+        let drop = rng.u64_below(parts.len())
+        let i: u64 = 0
+        loop {
+            if i >= parts.len() { break }
+            if i != drop { kept.push(parts[i].clone()) }
+            i = i + 1
+        }
+        return std.text.join(kept, ".")
+    }
+    if op == 1 {
+        parts.push(parts[rng.u64_below(parts.len())].clone())
+        return std.text.join(parts, ".")
+    }
+    if op == 2 && parts.len() > 1 {
+        let a = rng.u64_below(parts.len())
+        let b = rng.u64_below(parts.len())
+        let tmp = parts[a].clone()
+        parts[a] = parts[b].clone()
+        parts[b] = tmp
+        return std.text.join(parts, ".")
+    }
+    if op == 3 {
+        parts[rng.u64_below(parts.len())] = "".clone()
+        return std.text.join(parts, ".")
+    }
+    if op == 4 {
+        let at = rng.u64_below(parts.len())
+        parts[at] = "${parts[at]}="
+        return std.text.join(parts, ".")
+    }
+    if op == 5 {
+        let tricks = Vec.new<str>()
+        tricks.push("none")
+        tricks.push("HS256")
+        tricks.push("RS256")
+        tricks.push("{\"alg\":\"none\"}")
+        tricks.push("99999999999999999999")
+        tricks.push("-1")
+        parts[rng.u64_below(parts.len())] = tricks[rng.u64_below(tricks.len())].clone()
+        return std.text.join(parts, ".")
+    }
+    if op == 6 {
+        let at = rng.u64_below(parts.len())
+        let seg = parts[at]
+        if !seg.is_empty() {
+            let pos = rng.u64_below(seg.len())
+            if (seg.byte(pos) & 192) == 128 { return input.clone() }
+            parts[at] = "${seg[0..pos]}A${seg[pos + 1..seg.len()]}"
+        }
+        return std.text.join(parts, ".")
+    }
+    "${input}."
+}

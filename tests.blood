@@ -533,10 +533,310 @@ test "coverage branches merge and reports" {
 }
 
 test "coverage of undeclared files" {
+    // Anti-vacuum: a hit without declare() invents no total and
+    // counts nothing; unknown coverage is 0%, never 100%.
     let coverage = Coverage.new()
     coverage.hit("fresh.blood", 3)
-    assert coverage.lines_total("fresh.blood") == 3
-    assert coverage.lines_hit("fresh.blood") == 1
-    assert expect_near(coverage.percent("absent.blood"), 100.0, 0.001, "absent").ok
+    assert coverage.lines_total("fresh.blood") == 0
+    assert coverage.lines_hit("fresh.blood") == 0
+    assert expect_near(coverage.percent("absent.blood"), 0.0, 0.001, "absent").ok
+    assert expect_near(coverage.overall_percent(), 0.0, 0.001, "overall").ok
+    assert expect_near(coverage.branch_percent("absent.blood"), 0.0, 0.001, "branches").ok
     assert coverage.uncovered("absent.blood").is_empty()
+    assert !coverage.gate(0.0).ok
+    assert !Coverage.new().gate(1.0).ok
+    assert Coverage.new().gate(1.0).message.contains("vacuous")
+}
+
+// ---------- anti-vacuum gates ----------
+
+test "suite and all_of cannot pass vacuously" {
+    let empty = Suite.new("empty")
+    assert !empty.ok()
+    assert empty.exit_code() == 1
+    let skipped = Suite.new("skipped")
+    skipped.skip("later", "waiting")
+    assert !skipped.ok()
+    assert skipped.exit_code() == 1
+    let filtered = Suite.new("filtered")
+    filtered.only("nothing-matches")
+    filtered.case("real", || check_pass())
+    assert filtered.filtered == 1
+    assert !filtered.ok()
+    let no_checks = Vec.new<Check>()
+    assert !all_of(no_checks).ok
+    assert all_of(no_checks).message.contains("vacuous")
+}
+
+test "property runners reject zero cases" {
+    assert !for_all_i64(1, 0, 0, 10, |n| check_pass()).ok
+    assert !for_all_pair_i64(1, 0, 0, 10, |a, b| check_pass()).ok
+    assert !for_all_str(1, 0, "ab", 4, |s| check_pass()).ok
+    assert !for_all_vec_i64(1, 0, 4, 0, 10, |xs| check_pass()).ok
+    assert !for_all_bytes(1, 0, 8, |data| check_pass()).ok
+    assert for_all_i64(1, 0, 0, 10, |n| check_pass()).message.contains("vacuous")
+    assert !for_all_str(1, 10, "", 4, |s| check_pass()).ok
+}
+
+test "rng bytes and multibyte alphabet" {
+    let rng = Rng.new(11)
+    let data = rng.bytes(32)
+    assert data.len() <= 32
+    assert rng.bytes_exact(5).len() == 5
+    let verdict = for_all_bytes(3, 100, 16, |bytes| expect_lte_i64(bytes.len().to_i64(), 16, "bounded"))
+    assert verdict.ok
+    // Multibyte alphabet: whole characters only, never invalid UTF-8
+    // collapsing to "".
+    let seen_nonempty = false
+    let seed: u64 = 0
+    loop {
+        if seed >= 40 { break }
+        let gen = Rng.new(seed)
+        let text = gen.string("é€", 6)
+        if !text.is_empty() {
+            seen_nonempty = true
+            assert text.contains("é") || text.contains("€")
+        }
+        seed = seed + 1
+    }
+    assert seen_nonempty
+    let wide = Rng.new(9)
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        let n = wide.i64_in(-9223372036854775807, 9223372036854775807)
+        assert n >= -9223372036854775807
+        i = i + 1
+    }
+}
+
+test "shrinking str vec bytes and pair counterexamples" {
+    let str_fail = for_all_str(5, 100, "a", 8, |s| expect_lt_i64(s.len().to_i64(), 3, "short"))
+    assert !str_fail.ok
+    assert str_fail.message.contains("counterexample \"aaa\"")
+    let vec_fail = for_all_vec_i64(5, 100, 6, 0, 9, |xs| expect_lt_i64(xs.len().to_i64(), 2, "short"))
+    assert !vec_fail.ok
+    assert vec_fail.message.contains("counterexample [")
+    let bytes_fail = for_all_bytes(5, 100, 8, |data| expect_lt_i64(data.len().to_i64(), 2, "short"))
+    assert !bytes_fail.ok
+    assert bytes_fail.message.contains("counterexample hex:")
+    let pair_fail = for_all_pair_i64(5, 200, 0, 50, |a, b| expect_lt_i64(a + b, 10, "small sum"))
+    assert !pair_fail.ok
+    assert pair_fail.message.contains("counterexample (")
+    let replay = for_all_pair_i64(5, 200, 0, 50, |a, b| expect_lt_i64(a + b, 10, "small sum"))
+    assert replay.message == pair_fail.message
+    assert escape_str("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+}
+
+test "coverage cannot exceed 100 or shrink its total" {
+    let coverage = Coverage.new()
+    coverage.declare("a.blood", 10)
+    coverage.hit_range("a.blood", 1, 10)
+    coverage.declare("a.blood", 2)
+    assert coverage.lines_total("a.blood") == 10
+    assert expect_near(coverage.percent("a.blood"), 100.0, 0.001, "clamped").ok
+    assert format_percent(150.0) == "100.0"
+    assert format_percent(-5.0) == "0.0"
+    assert !coverage.gate_full(50.0, 50.0, 2).ok
+    coverage.branch_at("a.blood", 3, true)
+    coverage.branch_at("a.blood", 3, false)
+    assert coverage.gate_full(50.0, 50.0, 1).ok
+    assert !coverage.gate_full(50.0, 60.0, 1).ok
+}
+
+test "coverage merge is idempotent and commutative" {
+    let first = Coverage.new()
+    first.declare("a.blood", 4)
+    first.hit_range("a.blood", 1, 2)
+    first.branch_at("a.blood", 2, true)
+    first.branch_at("a.blood", 2, false)
+    first.branch("a.blood", true)
+    let before = first.report_json()
+    let snapshot = first.duplicate()
+    first.merge(snapshot)
+    assert first.report_json() == before
+    let second = Coverage.new()
+    second.declare("a.blood", 4)
+    second.hit_range("a.blood", 3, 4)
+    second.branch_at("a.blood", 3, true)
+    let ab = Coverage.new()
+    ab.merge(first)
+    ab.merge(second)
+    let ba = Coverage.new()
+    ba.merge(second)
+    ba.merge(first)
+    assert ab.report_json() == ba.report_json()
+    assert expect_near(ab.percent("a.blood"), 100.0, 0.001, "merged").ok
+}
+
+test "coverage json escapes adversarial file names" {
+    let coverage = Coverage.new()
+    coverage.declare("a\nb\t\"c\\d.blood", 2)
+    coverage.hit("a\nb\t\"c\\d.blood", 1)
+    let json = coverage.report_json()
+    assert json.contains("a\\nb\\t\\\"c\\\\d.blood")
+    assert !json.contains("a\nb")
+}
+
+// ---------- fuzz harness ----------
+
+fn frame_declared(data: Vec<u8>) -> u64 {
+    if data.len() < 4 { return 0 }
+    data[0].to_u64() * 16777216 + data[1].to_u64() * 65536 + data[2].to_u64() * 256 + data[3].to_u64()
+}
+
+fn frame_accepts(data: Vec<u8>) -> bool {
+    if data.len() < 4 { return false }
+    frame_declared(data) == data.len() - 4
+}
+
+fn frame_invariant(data: Vec<u8>) -> Check {
+    if frame_accepts(data) && frame_declared(data) > 1024 {
+        return check_fail("accepted oversized frame")
+    }
+    check_pass()
+}
+
+fn buggy_frame_invariant(data: Vec<u8>) -> Check {
+    // Buggy subject: trusts the length field and accepts any frame
+    // whose declared length is huge.
+    if data.len() >= 4 && frame_declared(data) > 1024 {
+        return check_fail("accepted lying length field ${frame_declared(data)}")
+    }
+    check_pass()
+}
+
+test "fuzz bytes over length-prefixed frames" {
+    let corpus = Corpus.new()
+    let valid = Vec.new<u8>()
+    valid.push(0)
+    valid.push(0)
+    valid.push(0)
+    valid.push(3)
+    valid.push(65)
+    valid.push(66)
+    valid.push(67)
+    corpus.add(valid)
+    corpus.add_str("plain seed")
+    assert fuzz_bytes(42, 300, 64, corpus, frame_invariant).ok
+    let buggy = fuzz_bytes(42, 300, 64, corpus, buggy_frame_invariant)
+    assert !buggy.ok
+    assert buggy.message.contains("seed 42")
+    assert buggy.message.contains("counterexample hex:")
+    let replay = fuzz_bytes(42, 300, 64, corpus, buggy_frame_invariant)
+    assert replay.message == buggy.message
+}
+
+test "fuzz harness rejects vacuous runs and bad corpus seeds" {
+    let corpus = Corpus.new()
+    corpus.add_str("seed")
+    assert !fuzz_bytes(1, 0, 16, corpus, frame_invariant).ok
+    assert !fuzz_bytes(1, 10, 0, corpus, frame_invariant).ok
+    assert !fuzz_bytes(1, 10, 16, Corpus.new(), frame_invariant).ok
+    assert !fuzz_str(1, 0, 16, corpus, |s| check_pass()).ok
+    assert !fuzz_segments(1, 0, vec_of("a.b.c", "x.y.z"), |s| check_pass()).ok
+    assert !fuzz_segments(1, 10, Vec.new<str>(), |s| check_pass()).ok
+    let poisoned = Corpus.new()
+    let bad = Vec.new<u8>()
+    bad.push(255)
+    bad.push(255)
+    bad.push(255)
+    bad.push(255)
+    poisoned.add(bad)
+    let verdict = fuzz_bytes(7, 10, 16, poisoned, buggy_frame_invariant)
+    assert !verdict.ok
+    assert verdict.message.contains("corpus seed 0")
+}
+
+test "truncate sweep covers every prefix" {
+    let record = Vec.new<u8>()
+    record.push(0)
+    record.push(0)
+    record.push(0)
+    record.push(2)
+    record.push(65)
+    record.push(66)
+    assert truncate_sweep(record, frame_invariant).ok
+    let torn = truncate_sweep(record, |data| {
+        if data.len() == 5 { check_fail("torn record visible") } else { check_pass() }
+    })
+    assert !torn.ok
+    assert torn.message.contains("prefix 5/6")
+    assert !truncate_sweep(Vec.new<u8>(), frame_invariant).ok
+}
+
+test "fuzz segments catches alg-style confusion" {
+    let corpus = vec_of("aaa.bbb.ccc", "ddd.eee.fff")
+    let strict = fuzz_segments(9, 300, corpus, |token| {
+        if token == "aaa.bbb.ccc" || token == "ddd.eee.fff" {
+            check_pass()
+        } else if split_count(token) == 3 && token.contains("none") {
+            check_fail("accepted alg confusion")
+        } else {
+            check_pass()
+        }
+    })
+    assert !strict.ok
+    assert strict.message.contains("counterexample")
+    let clean = fuzz_segments(9, 300, corpus, |token| check_pass())
+    assert clean.ok
+}
+
+fn split_count(text: str) -> u64 {
+    let count: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == 46 { count = count + 1 }
+        i = i + 1
+    }
+    count
+}
+
+// ---------- differential harness ----------
+
+fn oracle_count_a(text: str) -> str {
+    let count: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == 97 { count = count + 1 }
+        i = i + 1
+    }
+    "${count}"
+}
+
+fn subject_count_a(text: str) -> str {
+    let rest = text.replace("a", "")
+    "${text.len() - rest.len()}"
+}
+
+fn buggy_count_a(text: str) -> str {
+    if text.contains("aa") { "1".clone() } else { subject_count_a(text) }
+}
+
+test "differential corpus verdict and generated" {
+    let inputs = vec_of3("banana", "xyz", "aaa")
+    assert differential_str_corpus(inputs, oracle_count_a, subject_count_a).ok
+    let mismatch = differential_str_corpus(inputs, oracle_count_a, buggy_count_a)
+    assert !mismatch.ok
+    assert mismatch.message.contains("oracle \"3\" != subject \"1\"")
+    assert !differential_str_corpus(Vec.new<str>(), oracle_count_a, subject_count_a).ok
+    assert differential_verdict_corpus(inputs, |s| s.contains("a"), |s| oracle_count_a(s) != "0").ok
+    let verdict_mismatch = differential_verdict_corpus(inputs, |s| s.contains("a"), |s| s.contains("z"))
+    assert !verdict_mismatch.ok
+    assert verdict_mismatch.message.contains("oracle accepts=")
+    let corpus = Corpus.new()
+    corpus.add_str("banana")
+    corpus.add_str("xyz")
+    let generated = differential_bytes(4, 200, 32, corpus, |data| oracle_count_a(std.text.from_utf8_lossy(data)), |data| subject_count_a(std.text.from_utf8_lossy(data)))
+    assert generated.ok
+    let divergent = differential_bytes(4, 200, 32, corpus, |data| oracle_count_a(std.text.from_utf8_lossy(data)), |data| buggy_count_a(std.text.from_utf8_lossy(data)))
+    assert !divergent.ok
+    assert divergent.message.contains("counterexample hex:")
+    assert !differential_bytes(4, 0, 32, corpus, |data| "x".clone(), |data| "x".clone()).ok
+    assert differential_i64(4, 200, -100, 100, |n| n * 2, |n| n + n).ok
+    let int_divergent = differential_i64(4, 200, 0, 100, |n| n * 2, |n| if n > 10 { n } else { n * 2 })
+    assert !int_divergent.ok
+    assert int_divergent.message.contains("counterexample 11")
 }

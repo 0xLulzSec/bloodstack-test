@@ -1,0 +1,137 @@
+namespace bloodstack_test
+
+// Differential testing: run a subject implementation and an
+// independent oracle over the same inputs and fail on any divergence.
+//
+// The oracle must be independent of the subject (a reference parser,
+// the toolchain, a naive obviously-correct model): comparing a
+// function against itself, or against a helper that shares its core
+// algorithm, proves nothing. Counterexamples carry the input plus
+// both outputs, escaped/hex-encoded for exact replay.
+//
+// Anti-vacuum: zero cases and empty input lists fail.
+
+pub fn differential_str_corpus(inputs: Vec<str>, oracle: (str) -> str, subject: (str) -> str) -> Check {
+    if inputs.is_empty() {
+        return check_fail("differential vacuous: no inputs supplied")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= inputs.len() { break }
+        let expected = oracle(inputs[i])
+        let actual = subject(inputs[i])
+        if expected != actual {
+            return check_fail("differential mismatch on input ${i} \"${escape_str(inputs[i])}\": oracle \"${escape_str(expected)}\" != subject \"${escape_str(actual)}\"")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+// Accept/reject differential for parsers: oracle and subject must
+// agree on every verdict; a subject that accepts what the reference
+// rejects (or vice versa) is a finding.
+pub fn differential_verdict_corpus(inputs: Vec<str>, oracle: (str) -> bool, subject: (str) -> bool) -> Check {
+    if inputs.is_empty() {
+        return check_fail("differential vacuous: no inputs supplied")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= inputs.len() { break }
+        let expected = oracle(inputs[i])
+        let actual = subject(inputs[i])
+        if expected != actual {
+            return check_fail("differential verdict mismatch on input ${i} \"${escape_str(inputs[i])}\": oracle accepts=${expected}, subject accepts=${actual}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+pub fn differential_bytes_corpus(inputs: Vec<Vec<u8>>, oracle: (Vec<u8>) -> str, subject: (Vec<u8>) -> str) -> Check {
+    if inputs.is_empty() {
+        return check_fail("differential vacuous: no inputs supplied")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= inputs.len() { break }
+        let expected = oracle(inputs[i])
+        let actual = subject(inputs[i])
+        if expected != actual {
+            return check_fail("differential mismatch on input ${i} hex:${bytes_hex(inputs[i])}: oracle \"${escape_str(expected)}\" != subject \"${escape_str(actual)}\"")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+// Generated differential: corpus seeds verbatim, then seeded
+// mutations, comparing oracle vs subject on each. A divergence is
+// shrunk by chunk deletion while the outputs still differ.
+pub fn differential_bytes(seed: u64, cases: u64, max_len: u64, corpus: Corpus, oracle: (Vec<u8>) -> str, subject: (Vec<u8>) -> str) -> Check {
+    if cases == 0 {
+        return check_fail("differential vacuous (seed ${seed}): cases=0 proves nothing")
+    }
+    if corpus.is_empty() {
+        return check_fail("differential vacuous (seed ${seed}): empty corpus")
+    }
+    if max_len == 0 {
+        return check_fail("differential vacuous (seed ${seed}): max_len=0")
+    }
+    let s: u64 = 0
+    loop {
+        if s >= corpus.len() { break }
+        let input = corpus.get(s)
+        let verdict = differential_one_bytes(input, oracle, subject)
+        if !verdict.ok {
+            return check_fail("differential failed (seed ${seed}, corpus seed ${s}): ${verdict.message}")
+        }
+        s = s + 1
+    }
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let base = corpus.get(rng.u64_below(corpus.len()))
+        let input = mutate_bytes(mut rng, base, max_len)
+        let verdict = differential_one_bytes(input, oracle, subject)
+        if !verdict.ok {
+            let shrunk = shrink_bytes(input, |data| {
+                if oracle(data) == subject(data) { check_pass() } else { check_fail("diverges") }
+            })
+            return check_fail("differential failed (seed ${seed}, case ${i}): counterexample hex:${bytes_hex(shrunk)} oracle \"${escape_str(oracle(shrunk))}\" != subject \"${escape_str(subject(shrunk))}\" (generated hex:${bytes_hex(input)})")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
+fn differential_one_bytes(input: Vec<u8>, oracle: (Vec<u8>) -> str, subject: (Vec<u8>) -> str) -> Check {
+    let expected = oracle(input)
+    let actual = subject(input)
+    if expected == actual {
+        check_pass()
+    } else {
+        check_fail("counterexample hex:${bytes_hex(input)} oracle \"${escape_str(expected)}\" != subject \"${escape_str(actual)}\"")
+    }
+}
+
+pub fn differential_i64(seed: u64, cases: u64, lo: i64, hi: i64, oracle: (i64) -> i64, subject: (i64) -> i64) -> Check {
+    if cases == 0 {
+        return check_fail("differential vacuous (seed ${seed}): cases=0 proves nothing")
+    }
+    let rng = Rng.new(seed)
+    let i: u64 = 0
+    loop {
+        if i >= cases { break }
+        let value = rng.i64_in(lo, hi)
+        if oracle(value) != subject(value) {
+            let shrunk = shrink_i64(lo, value, |n| {
+                if oracle(n) == subject(n) { check_pass() } else { check_fail("diverges") }
+            })
+            return check_fail("differential failed (seed ${seed}, case ${i}): counterexample ${shrunk} oracle ${oracle(shrunk)} != subject ${subject(shrunk)} (generated ${value})")
+        }
+        i = i + 1
+    }
+    check_pass()
+}

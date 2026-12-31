@@ -4,10 +4,21 @@ namespace bloodstack_test
 //
 // Coverage is fed explicitly: declare(file, total_lines) registers a
 // file, hit(file, line) records an executed line (from instrumentation
-// points, a runner, or a test double), and branch(file, taken) counts
-// branch outcomes. The model then answers percent per file and overall,
-// lists uncovered lines, renders a text table or JSON document, merges
-// reports from separate runs, and gates a build through a Check.
+// points, a runner, or a test double), and branch_at(file, line,
+// taken) records one identified branch outcome. This is a MODEL, not
+// a measurement: nothing here instruments code, and a percent is only
+// as honest as the hits fed in. What the model does guarantee is that
+// it cannot report success vacuously:
+//
+// - no declared lines (or an undeclared file) is 0.0%, never 100.0;
+// - gate() fails on an empty model even for a 0% minimum;
+// - declare() can never shrink a total below lines already hit, so a
+//   percent can never exceed 100;
+// - hit() on an undeclared file records nothing until declare() gives
+//   the file a real total (a lone hit used to invent total = line and
+//   report 100%);
+// - branches carry identity (file + line + direction), so merging a
+//   run with itself is idempotent for branches as well as lines.
 
 pub struct FileCoverage {
     pub file: str
@@ -15,6 +26,8 @@ pub struct FileCoverage {
     pub branches_total: u64
     pub branches_taken: u64
     hit_lines: Vec<u64>
+    branch_keys: Vec<str>
+    branch_seq: u64
 }
 
 pub struct Coverage {
@@ -26,10 +39,37 @@ pub fn Coverage.new() -> Coverage {
     Coverage { files: Map.new<str, FileCoverage>(), order: Vec.new<str>() }
 }
 
+fn empty_file(file: str) -> FileCoverage {
+    FileCoverage {
+        file: file.clone(),
+        total_lines: 0,
+        branches_total: 0,
+        branches_taken: 0,
+        hit_lines: Vec.new<u64>(),
+        branch_keys: Vec.new<str>(),
+        branch_seq: 0,
+    }
+}
+
+fn max_hit_line(entry: FileCoverage) -> u64 {
+    let best: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= entry.hit_lines.len() { break }
+        if entry.hit_lines[i] > best { best = entry.hit_lines[i] }
+        i = i + 1
+    }
+    best
+}
+
+// Register a file. Re-declaring may only grow the total, and never
+// below the highest line already hit.
 pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
     if c.files.contains(file) {
         let entry = c.files.lookup(file) ?? empty_file(file)
-        entry.total_lines = total_lines
+        let floor = max_hit_line(entry)
+        let grown = if total_lines > entry.total_lines { total_lines } else { entry.total_lines }
+        entry.total_lines = if grown > floor { grown } else { floor }
         c.files.insert(file.clone(), entry)
         return
     }
@@ -40,24 +80,16 @@ pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
         branches_total: 0,
         branches_taken: 0,
         hit_lines: Vec.new<u64>(),
+        branch_keys: Vec.new<str>(),
+        branch_seq: 0,
     })
 }
 
-fn empty_file(file: str) -> FileCoverage {
-    FileCoverage {
-        file: file.clone(),
-        total_lines: 0,
-        branches_total: 0,
-        branches_taken: 0,
-        hit_lines: Vec.new<u64>(),
-    }
-}
-
-// Record one executed line. Lines outside 1..=total_lines and repeats
-// are ignored, so instrumentation can report freely. An undeclared file
-// is declared on the spot with total_lines = line.
+// Record one executed line. The file must be declared first; hits for
+// undeclared files, line 0, lines past the total, and repeats are
+// ignored.
 pub fn Coverage.hit(mut c: Coverage, file: str, line: u64) {
-    if !c.files.contains(file) { c.declare(file, line) }
+    if !c.files.contains(file) { return }
     let entry = c.files.lookup(file) ?? empty_file(file)
     if line == 0 || line > entry.total_lines { return }
     let i: u64 = 0
@@ -76,21 +108,53 @@ pub fn Coverage.hit_range(mut c: Coverage, file: str, first: u64, last: u64) {
         if line > last { break }
         c.hit(file, line)
         line = line + 1
+        if line == 0 { break }
     }
 }
 
-pub fn Coverage.branch(mut c: Coverage, file: str, taken: bool) {
+fn Coverage.record_branch_key(mut c: Coverage, file: str, key: str, taken: bool) {
     if !c.files.contains(file) { c.declare(file, 0) }
     let entry = c.files.lookup(file) ?? empty_file(file)
+    let i: u64 = 0
+    loop {
+        if i >= entry.branch_keys.len() { break }
+        if entry.branch_keys[i] == key { return }
+        i = i + 1
+    }
+    entry.branch_keys.push(key.clone())
     entry.branches_total = entry.branches_total + 1
     if taken { entry.branches_taken = entry.branches_taken + 1 }
     c.files.insert(file.clone(), entry)
+}
+
+// Record one identified branch outcome. The same (file, line,
+// direction) recorded twice counts once, so merge(x, x) == x.
+pub fn Coverage.branch_at(mut c: Coverage, file: str, line: u64, taken: bool) {
+    c.record_branch_key(file, "at:${line}:${taken}", taken)
+}
+
+// Legacy event form: each call is a distinct event within this model
+// (sequence-numbered), so merging a run with itself still does not
+// double-count. Prefer branch_at: two independent runs that both use
+// branch() produce the same sequence keys and will under-count when
+// merged, which is exactly the ambiguity branch_at removes.
+pub fn Coverage.branch(mut c: Coverage, file: str, taken: bool) {
+    if !c.files.contains(file) { c.declare(file, 0) }
+    let entry = c.files.lookup(file) ?? empty_file(file)
+    let seq = entry.branch_seq
+    entry.branch_seq = seq + 1
+    c.files.insert(file.clone(), entry)
+    c.record_branch_key(file, "seq:${seq}:${taken}", taken)
 }
 
 pub fn Coverage.files(c: Coverage) -> Vec<str> {
     let names = c.order.clone()
     names.sort()
     names
+}
+
+pub fn Coverage.file_count(c: Coverage) -> u64 {
+    c.order.len()
 }
 
 pub fn Coverage.lines_hit(c: Coverage, file: str) -> u64 {
@@ -105,34 +169,62 @@ pub fn Coverage.lines_total(c: Coverage, file: str) -> u64 {
     (entry ?? empty_file(file)).total_lines
 }
 
-// Percent with one decimal, e.g. 87.5. A file with no declared lines
-// reports 100.0.
-pub fn Coverage.percent(c: Coverage, file: str) -> f64 {
-    let total = c.lines_total(file)
-    if total == 0 { return 100.0 }
-    c.lines_hit(file).to_f64() * 100.0 / total.to_f64()
-}
-
-pub fn Coverage.overall_percent(c: Coverage) -> f64 {
-    let hit: u64 = 0
+pub fn Coverage.total_lines(c: Coverage) -> u64 {
     let total: u64 = 0
     let i: u64 = 0
     loop {
         if i >= c.order.len() { break }
-        hit = hit + c.lines_hit(c.order[i])
         total = total + c.lines_total(c.order[i])
         i = i + 1
     }
-    if total == 0 { return 100.0 }
-    hit.to_f64() * 100.0 / total.to_f64()
+    total
+}
+
+pub fn Coverage.total_hit(c: Coverage) -> u64 {
+    let hit: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= c.order.len() { break }
+        hit = hit + c.lines_hit(c.order[i])
+        i = i + 1
+    }
+    hit
+}
+
+// Percent with one decimal, e.g. 87.5. A file with no declared lines
+// reports 0.0: unknown coverage is not full coverage.
+pub fn Coverage.percent(c: Coverage, file: str) -> f64 {
+    let total = c.lines_total(file)
+    if total == 0 { return 0.0 }
+    c.lines_hit(file).to_f64() * 100.0 / total.to_f64()
+}
+
+pub fn Coverage.overall_percent(c: Coverage) -> f64 {
+    let total = c.total_lines()
+    if total == 0 { return 0.0 }
+    c.total_hit().to_f64() * 100.0 / total.to_f64()
 }
 
 pub fn Coverage.branch_percent(c: Coverage, file: str) -> f64 {
     let entry = c.files.lookup(file)
-    if entry is .None { return 100.0 }
+    if entry is .None { return 0.0 }
     let e = entry ?? empty_file(file)
-    if e.branches_total == 0 { return 100.0 }
+    if e.branches_total == 0 { return 0.0 }
     e.branches_taken.to_f64() * 100.0 / e.branches_total.to_f64()
+}
+
+pub fn Coverage.overall_branch_percent(c: Coverage) -> f64 {
+    let taken: u64 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= c.order.len() { break }
+        taken = taken + branch_taken_of(c, c.order[i])
+        total = total + branch_total_of(c, c.order[i])
+        i = i + 1
+    }
+    if total == 0 { return 0.0 }
+    taken.to_f64() * 100.0 / total.to_f64()
 }
 
 pub fn Coverage.uncovered(c: Coverage, file: str) -> Vec<u64> {
@@ -156,8 +248,10 @@ pub fn Coverage.uncovered(c: Coverage, file: str) -> Vec<u64> {
     out
 }
 
-// Fold another run into this one: line hits union, branch counts add,
-// declared totals take the larger value.
+// Fold another run into this one: line hits and branch identities
+// union, declared totals take the larger value. Idempotent and
+// commutative: merge(x, x) == x and merge(a, b) == merge(b, a) in
+// every reported percent.
 pub fn Coverage.merge(mut c: Coverage, other: Coverage) {
     let i: u64 = 0
     loop {
@@ -172,16 +266,34 @@ pub fn Coverage.merge(mut c: Coverage, other: Coverage) {
             c.hit(file, entry.hit_lines[j])
             j = j + 1
         }
+        let k: u64 = 0
+        loop {
+            if k >= entry.branch_keys.len() { break }
+            let key = entry.branch_keys[k]
+            c.record_branch_key(file, key, key.ends_with(":true"))
+            k = k + 1
+        }
         let mine = c.files.lookup(file) ?? empty_file(file)
-        mine.branches_total = mine.branches_total + entry.branches_total
-        mine.branches_taken = mine.branches_taken + entry.branches_taken
-        c.files.insert(file.clone(), mine)
+        if entry.branch_seq > mine.branch_seq {
+            mine.branch_seq = entry.branch_seq
+            c.files.insert(file.clone(), mine)
+        }
         i = i + 1
     }
 }
 
+pub fn Coverage.duplicate(c: Coverage) -> Coverage {
+    let copy = Coverage.new()
+    copy.merge(c)
+    copy
+}
+
 // Build gate: overall line coverage at or above `minimum` percent.
+// An empty model fails at any minimum, including 0.
 pub fn Coverage.gate(c: Coverage, minimum: f64) -> Check {
+    if c.total_lines() == 0 {
+        return check_fail("coverage gate: no declared lines (vacuous model proves nothing)")
+    }
     let actual = c.overall_percent()
     if actual >= minimum {
         check_pass()
@@ -190,9 +302,35 @@ pub fn Coverage.gate(c: Coverage, minimum: f64) -> Check {
     }
 }
 
+// Full gate: line percent, branch percent, and a minimum number of
+// declared files, so a model covering one trivial file cannot pass
+// for a whole package.
+pub fn Coverage.gate_full(c: Coverage, minimum_lines: f64, minimum_branches: f64, minimum_files: u64) -> Check {
+    if c.file_count() < minimum_files {
+        return check_fail("coverage gate: expected at least ${minimum_files} declared file(s), got ${c.file_count()}")
+    }
+    let lines = c.gate(minimum_lines)
+    if !lines.ok { return lines }
+    let actual = c.overall_branch_percent()
+    if actual >= minimum_branches {
+        check_pass()
+    } else {
+        check_fail("coverage gate: expected at least ${minimum_branches}% branches, got ${format_percent(actual)}%")
+    }
+}
+
+// One decimal, clamped to [0.0, 100.0].
 pub fn format_percent(value: f64) -> str {
-    let scaled = (value * 10.0 + 0.5).to_u64()
-    "${scaled / 10}.${scaled % 10}"
+    let clamped = if value < 0.0 {
+        0.0
+    } else if value > 100.0 {
+        100.0
+    } else {
+        value
+    }
+    let scaled = (clamped * 10.0 + 0.5).to_u64()
+    let capped = if scaled > 1000 { 1000 } else { scaled }
+    "${capped / 10}.${capped % 10}"
 }
 
 pub fn Coverage.report(c: Coverage) -> str {
@@ -253,6 +391,36 @@ fn branch_total_of(c: Coverage, file: str) -> u64 {
     (entry ?? empty_file(file)).branches_total
 }
 
+// Full JSON string escaping, including control bytes as \u00XX, so an
+// adversarial file name cannot produce invalid JSON.
 fn json_escape(text: str) -> str {
-    text.replace("\\", "\\\\").replace("\"", "\\\"")
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 34 {
+            buf.push_str("\\\"")
+        } else if b == 92 {
+            buf.push_str("\\\\")
+        } else if b == 10 {
+            buf.push_str("\\n")
+        } else if b == 13 {
+            buf.push_str("\\r")
+        } else if b == 9 {
+            buf.push_str("\\t")
+        } else if b == 8 {
+            buf.push_str("\\b")
+        } else if b == 12 {
+            buf.push_str("\\f")
+        } else if b < 32 {
+            buf.push_str("\\u00")
+            buf.push_str(hex_digit(b.to_u64() >> 4))
+            buf.push_str(hex_digit(b.to_u64() & 15))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
 }

@@ -24,6 +24,9 @@ pub fn Check.and(a: Check, b: Check) -> Check {
 }
 
 pub fn all_of(checks: Vec<Check>) -> Check {
+    if checks.is_empty() {
+        return check_fail("all_of: no checks supplied (vacuous)")
+    }
     let i: u64 = 0
     loop {
         if i >= checks.len() { break }
@@ -322,11 +325,13 @@ pub fn Suite.skip(mut s: Suite, name: str, reason: str) {
     s.log.push("skip ${full}: ${reason}")
 }
 
-pub fn Suite.ok(s: Suite) -> bool { s.failed == 0 }
+// Anti-vacuum: a suite with no passing case (empty, all skipped, or
+// all filtered out) is not ok and does not exit 0.
+pub fn Suite.ok(s: Suite) -> bool { s.passed > 0 && s.failed == 0 }
 
 pub fn Suite.total(s: Suite) -> u64 { s.passed + s.failed + s.skipped }
 
-pub fn Suite.exit_code(s: Suite) -> u64 { if s.failed == 0 { 0 } else { 1 } }
+pub fn Suite.exit_code(s: Suite) -> u64 { if s.ok() { 0 } else { 1 } }
 
 pub fn Suite.report(s: Suite) -> str {
     let buf = std.bytes.Bytes.new()
