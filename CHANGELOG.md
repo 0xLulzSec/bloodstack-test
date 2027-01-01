@@ -24,6 +24,15 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   non-cryptographic digest / uninstrumented branches limits are
   documented in README.
 
+### Changed
+
+- Integrated current `main` (Blood 0.0.29 / v0.1.1) into
+  `hardening/qc-pass` so the pull request against `main` is
+  mergeable, keeping the pinned checkout, checksum-verified Blood
+  install, and coverage-instrumentation smoke members. Added
+  `.github/CODEOWNERS`; `SHA256SUMS` now covers every tracked file
+  except itself, including `.github/workflows/ci.yml`.
+
 ## [0.1.1] - 2027-01-01
 
 ### Changed
