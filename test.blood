@@ -228,6 +228,21 @@ pub fn expect_vec_eq_i64(actual: Vec<i64>, expected: Vec<i64>, label: str) -> Ch
     check_pass()
 }
 
+pub fn expect_vec_eq_u64(actual: Vec<u64>, expected: Vec<u64>, label: str) -> Check {
+    if actual.len() != expected.len() {
+        return check_fail("${label}: expected ${expected.len()} items, got ${actual.len()} items")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= actual.len() { break }
+        if actual[i] != expected[i] {
+            return check_fail("${label}: item ${i} expected ${expected[i]}, got ${actual[i]}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
 pub fn expect_vec_contains_str(actual: Vec<str>, needle: str, label: str) -> Check {
     let i: u64 = 0
     loop {

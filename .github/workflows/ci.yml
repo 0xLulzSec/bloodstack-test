@@ -12,15 +12,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.29
         run: |
           set -euo pipefail
-          asset="blood-0.0.28-linux-x86_64.tar.gz"
-          curl -fsSL -o "$asset" "https://github.com/anomalyco/blood/releases/download/v0.0.28/$asset"
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $asset" | sha256sum --check --strict -
-          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood-0.0.28"
-          tar -xzf "$asset" -C "$HOME/.local/opt/blood-0.0.28" --strip-components=1
-          blood_bin="$(find "$HOME/.local/opt/blood-0.0.28" -type f -name blood -print -quit)"
+          asset="blood-0.0.29-linux-x86_64.tar.gz"
+          curl -fsSL -o "$asset" "https://github.com/anomalyco/blood/releases/download/v0.0.29/$asset"
+          echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  $asset" | sha256sum --check --strict -
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/blood-0.0.29"
+          tar -xzf "$asset" -C "$HOME/.local/opt/blood-0.0.29" --strip-components=1
+          blood_bin="$(find "$HOME/.local/opt/blood-0.0.29" -type f -name blood -print -quit)"
           test -n "$blood_bin"
           chmod +x "$blood_bin"
           echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"

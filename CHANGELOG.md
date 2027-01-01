@@ -5,6 +5,31 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Real coverage instrumentation: `instrument_source(file, source,
+  probe_sink)` rewrites Blood source with a probe before every
+  executable statement-start line and returns a manifest (source
+  digest + executable-line set); `ingest_probe_log(manifest, log)`
+  folds a probe log emitted by running the instrumented program
+  back into `Coverage`, failing closed as a whole on malformed,
+  foreign, or non-executable probes; `gate_instrumented` accepts
+  only instrumented coverage (manual hits, denominator games, and
+  manual/different-digest merges cannot launder into it).
+  `expect_vec_eq_u64` assertion. `ci-smoke.sh` now instruments,
+  compiles, runs, ingests, and gates a sample program end to end
+  and rejects a forged probe. Transformer refusals (one-line
+  bodies, match arms, block comments, unterminated strings,
+  sink defined in-source, vacuous sources) and the
+  non-cryptographic digest / uninstrumented branches limits are
+  documented in README.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
 ## [0.1.0] - 2026-12-31
 
 - Audit fix: `mutate_segments` replaces a whole UTF-8 character

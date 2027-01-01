@@ -4,7 +4,7 @@ A testing framework in **pure Blood Lang**: assertions that return
 values, suites with groups and filters, fixtures, mocks and spies,
 snapshot testing, seeded property-based checks, a deterministic
 fuzz + differential harness, an HTTP test client model, and a
-coverage recording and reporting model. No FFI, no dependencies:
+real source-instrumented coverage. No FFI, no dependencies:
 a library package (no `entry`, `caps: []`) plus a runnable tour in
 the `examples/` workspace member.
 
@@ -29,7 +29,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-test"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -304,31 +304,55 @@ as their token, and an object/array value as its raw JSON slice.
 
 ## Coverage
 
-Coverage is a recording and reporting **model** fed explicitly —
-it does not instrument code, and a percent is only as honest as the
-hits fed in. What it guarantees is non-vacuity: no declared lines is
-0.0% (never 100%), `gate()` fails on an empty model at any minimum,
-totals never shrink below lines already hit (percent never exceeds
-100), hits for undeclared files count nothing, and branches carry
-identity (`branch_at(file, line, taken)`) so merging a run with
-itself is idempotent. `gate()` also fails when no line was hit at
-all (even at a 0% minimum) or the minimum is not a percent in
-[0, 100]; `gate_full` fails when no branch was recorded; branch
-records for undeclared files count nothing (no phantom files),
-`branch_at` on line 0 or past the declared total counts nothing
-(no phantom branches), an unnamed file cannot be declared, and
-report file names are flattened against line forgery;
-declared totals are clamped to `MAX_COVERAGE_LINES` and
-`hit_range` is bounded by the declared total, so reports stay
-bounded. `gate_full(min_lines, min_branches,
-min_files)` also requires a minimum number of declared files.
-`declare(file, total_lines)` registers a file, `hit(file, line)` and
-`hit_range` record executed lines from instrumentation points or a
-runner, and `branch(file, taken)` counts branch outcomes. From there:
-`percent(file)`, `branch_percent(file)`, `overall_percent()`,
-`uncovered(file)`, `merge(other)` to fold runs together,
-`gate(minimum_percent)` as a build-gating `Check`, and `report()` /
-`report_json()` for output.
+Coverage is **measured by instrumentation**, not declared.
+`instrument_source(file, source, probe_sink)` rewrites Blood source,
+inserting `<probe_sink>("cov:<file>:<line>")` immediately before
+every executable statement-start line inside a function/test body,
+and returns the instrumented source plus a manifest binding the
+file to a digest of the exact original source and its
+executable-line set. The sink is caller-supplied (a plain identifier
+or dotted path, defined outside the instrumented source) so its
+effects match the instrumented code; it must not raise an unhandled
+failure at the probe site. Running the instrumented program emits a
+probe log; `ingest_probe_log(manifest, log)` folds it back into
+`Coverage` and fails closed as a whole on any malformed, foreign, or
+non-executable probe line, so a forged or stale log cannot inflate
+the percent. `gate_instrumented(minimum_percent, minimum_files)`
+accepts only instrumented coverage: manually declared hits never
+satisfy it, manual hits on non-executable lines count nothing,
+re-declaring cannot shrink the executable denominator, and merging
+manual or different-digest coverage into an instrumented file is
+skipped rather than laundered. Percent and `uncovered(file)` are
+over executable lines. `ci-smoke.sh` proves the whole path end to
+end: instrument a sample program, compile and run it, ingest its
+real probe log (85.7% lines, 6/7), and reject a forged extra probe.
+
+The transformer refuses rather than guesses: one-line function
+bodies, match arms (`=>`), block comments, unterminated strings,
+unbalanced braces, a missing leading `namespace`, an already
+instrumented source, a sink defined in the instrumented source, and
+sources with no executable lines all fail with a `Check` and empty
+output. Continuation lines of a multi-line statement are covered by
+the statement-start probe, not counted separately. Branch outcomes
+are not instrumented: `branch_at(file, line, taken)` remains a
+declared model, and `gate_instrumented` gates lines only. The
+manifest digest is a non-cryptographic FNV pair — it binds a log to
+a source revision against accidents and stale logs, it is not an
+attestation that a log was produced by running the program.
+
+The declared model remains for branch outcomes and test doubles:
+`declare(file, total_lines)`, `hit(file, line)`, `hit_range`, and
+`branch(file, taken)`. It guarantees non-vacuity: no declared lines
+is 0.0% (never 100%), `gate()` fails on an empty model at any
+minimum or when no line was hit, totals never shrink below lines
+already hit, hits/branches for undeclared files and phantom
+`branch_at` lines count nothing, an unnamed file cannot be
+declared, report names are flattened against line forgery, and
+declared totals clamp to `MAX_COVERAGE_LINES`. `gate_full` also
+requires recorded branches and a minimum number of declared files.
+From either form: `percent(file)`, `branch_percent(file)`,
+`overall_percent()`, `uncovered(file)`, `merge(other)`,
+`gate(minimum_percent)`, and `report()` / `report_json()`.
 
 ```text
 coverage report
@@ -344,15 +368,16 @@ blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test   # execute, don't trust cached verdicts
 cd examples && blood run     # example exercising every part
 bash ci-smoke.sh             # suite (no verdict cache) + example verbatim
-                             # + clean consumer + verdict-forge probe
+                             # + clean consumer + instrument/run/ingest/gate
+                             # + verdict-forge probe
 # The clean consumer in ci-smoke.sh is the sibling-adoption proof: a
 # separate package depending on bloodstack_test by path, exercising
 # Suite/fuzz/differential/snapshot/coverage/HTTP through the public
 # API. CI (.github/workflows/ci.yml, pinned actions, ubuntu-24.04,
-# Blood 0.0.28 + SHA256) runs check + test + this smoke on every push.
+# Blood 0.0.29 + SHA256) runs check + test + this smoke on every push.
 ```
 
-Requires Blood 0.0.28 (pinned in `workspace.blood`). Blood is
+Requires Blood 0.0.29 (pinned in `workspace.blood`). Blood is
 pre-alpha; APIs may change with the language.
 
 ## License

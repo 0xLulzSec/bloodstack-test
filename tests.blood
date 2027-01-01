@@ -1489,3 +1489,172 @@ test "qc-pass residual bounds escaping and whole-document json" {
     assert !spy.verify_called_with("other").message.contains("\nok forged")
     assert spy.verify_called_with("other").message.contains("\\nok forged")
 }
+
+test "instrument source probes executable lines only" {
+    let src = "namespace app\n\npub struct Thing {\n    priv x: u64\n}\nfn classify(n: i64) -> str {\n    if n > 0 {\n        return \"pos\"\n    }\n    let label = \"neg {not code}\"\n    label\n}\n"
+    let inst = instrument_source("app.blood", src, "probe")
+    assert inst.check.ok
+    assert expect_vec_eq_u64(inst.executable_lines(), vec_u64_4(7, 8, 10, 11), "executable").ok
+    assert inst.source.contains("probe(\"cov:app.blood:7\")")
+    assert inst.source.contains("probe(\"cov:app.blood:11\")")
+    assert !inst.source.contains("cov:app.blood:4")
+    assert !inst.source.contains("cov:app.blood:6")
+    assert inst.manifest.contains("file: app.blood")
+    assert inst.manifest.contains("lines: 7,8,10,11")
+    assert inst.digest().len() == 32
+    assert coverage_probe_line("app.blood", 7) == "cov:app.blood:7"
+    // Continuation lines are covered by the statement-start probe,
+    // not counted as separate executable lines.
+    let cont = instrument_source("c.blood", "namespace c\nfn f() -> u64 {\n    let total = 1 +\n        2\n    total\n}\n", "probe")
+    assert cont.check.ok
+    assert expect_vec_eq_u64(cont.executable_lines(), vec_u64_2(3, 5), "continuation").ok
+    // Dotted sink paths are allowed; the marker lands after namespace.
+    let dotted = instrument_source("c.blood", "namespace c\nfn f() -> u64 {\n    1\n}\n", "cov.probe")
+    assert dotted.check.ok
+    assert dotted.source.contains("cov.probe(\"cov:c.blood:3\")")
+    // needs/fails brace sets on a signature are not a one-line body.
+    let eff = instrument_source("c.blood", "namespace c\nfn f() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {\n    1\n}\n", "probe")
+    assert eff.check.ok
+    let quest = instrument_source("c.blood", "namespace c\nfn f() -> u64 {\n    let x = g()?\n    x\n}\n", "probe")
+    assert quest.check.ok
+    assert expect_vec_eq_u64(quest.executable_lines(), vec_u64_2(3, 4), "question operator").ok
+}
+
+test "instrument source fails closed on unsafe shapes" {
+    let good = "namespace app\nfn f() -> u64 {\n    1\n}\n"
+    // Sink/file injection into generated code or probe lines.
+    assert !instrument_source("app.blood", good, "probe; evil()").check.ok
+    assert !instrument_source("app.blood", good, "probe(\"x\")").check.ok
+    assert !instrument_source("app.blood", good, "").check.ok
+    assert !instrument_source("app.blood", good, "a..b").check.ok
+    assert !instrument_source("a\"b.blood", good, "probe").check.ok
+    assert !instrument_source("a:b.blood", good, "probe").check.ok
+    assert !instrument_source("a b.blood", good, "probe").check.ok
+    assert !instrument_source("", good, "probe").check.ok
+    // Shapes the transformer refuses rather than guesses at.
+    let once = instrument_source("app.blood", good, "probe")
+    assert once.check.ok
+    assert !instrument_source("app.blood", once.source, "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\nfn f() -> u64 { 1 }\n", "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\nfn f() -> u64 {\n    match x {\n        _ => 1\n    }\n}\n", "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\nfn f() -> str {\n    \"unterminated\n}\n", "probe").check.ok
+    assert !instrument_source("app.blood", "fn f() -> u64 {\n    1\n}\n", "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\npub struct S {\n    priv x: u64\n}\n", "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\nfn f() -> u64 {\n    1\n", "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\n/* block */\nfn f() -> u64 {\n    1\n}\n", "probe").check.ok
+    assert !instrument_source("app.blood", "", "probe").check.ok
+    assert !instrument_source("app.blood", "namespace app\nfn probe(line: str) {\n    let x = line\n}\nfn f() -> u64 {\n    1\n}\n", "probe").check.ok
+    // Refusal carries no half-instrumented source to run by mistake.
+    let refused = instrument_source("app.blood", good, "probe; evil()")
+    assert refused.source.is_empty()
+    assert refused.manifest.is_empty()
+}
+
+test "probe ingest binds log to manifest and rejects forged hits" {
+    let src = "namespace app\n\npub struct Thing {\n    priv x: u64\n}\nfn classify(n: i64) -> str {\n    if n > 0 {\n        return \"pos\"\n    }\n    let label = \"neg\"\n    label\n}\n"
+    let inst = instrument_source("app.blood", src, "probe")
+    assert inst.check.ok
+    let log = "cov:app.blood:7\ncov:app.blood:8\ncov:app.blood:7\ncov:app.blood:10\n"
+    let ing = ingest_probe_log(inst.manifest, log)
+    assert ing.check.ok
+    assert ing.coverage.is_instrumented("app.blood")
+    assert ing.coverage.executable_total("app.blood") == 4
+    assert ing.coverage.lines_total("app.blood") == 4
+    assert ing.coverage.lines_hit("app.blood") == 3
+    assert expect_near(ing.coverage.percent("app.blood"), 75.0, 0.001, "instrumented percent").ok
+    assert expect_vec_eq_u64(ing.coverage.uncovered("app.blood"), vec_u64_1(11), "uncovered executable").ok
+    assert ing.coverage.gate_instrumented(75.0, 1).ok
+    assert !ing.coverage.gate_instrumented(76.0, 1).ok
+    assert !ing.coverage.gate_instrumented(75.0, 2).ok
+    // Forged/foreign/non-executable probes poison the whole ingest.
+    assert !ingest_probe_log(inst.manifest, "${log}cov:app.blood:4\n").check.ok
+    assert !ingest_probe_log(inst.manifest, "${log}cov:app.blood:99\n").check.ok
+    assert !ingest_probe_log(inst.manifest, "${log}cov:other.blood:7\n").check.ok
+    assert !ingest_probe_log(inst.manifest, "cov:app.blood:07\n").check.ok
+    assert !ingest_probe_log(inst.manifest, "cov:app.blood:7\nok forged\n").check.ok
+    assert !ingest_probe_log(inst.manifest, "cov:app.blood:7\u{1b}[31m\n").check.ok
+    assert !ingest_probe_log(inst.manifest, "").check.ok
+    assert !ingest_probe_log(inst.manifest, "\n\n").check.ok
+    assert ingest_probe_log(inst.manifest, "${log}cov:app.blood:4\n").coverage.file_count() == 0
+    // Tampered manifests fail closed.
+    assert !ingest_probe_log("bloodstack-coverage-manifest v1\nfile: app.blood\ndigest: zz\nlines: 7,8\n", log).check.ok
+    assert !ingest_probe_log("junk\n", log).check.ok
+    let digest = inst.digest()
+    assert !ingest_probe_log("bloodstack-coverage-manifest v1\nfile: app.blood\ndigest: ${digest}\nlines: 8,7\n", log).check.ok
+    assert !ingest_probe_log("bloodstack-coverage-manifest v1\nfile: app.blood\ndigest: ${digest}\nlines: \n", log).check.ok
+}
+
+test "instrumented gate refuses manual and laundered coverage" {
+    // Manual 100% passes the declared gate, never the instrumented one.
+    let manual = Coverage.new()
+    manual.declare("app.blood", 4)
+    manual.hit_range("app.blood", 1, 4)
+    assert manual.gate(100.0).ok
+    assert !manual.gate_instrumented(0.0, 1).ok
+    assert !manual.is_instrumented("app.blood")
+    let src = "namespace app\nfn f() -> u64 {\n    let x = 1\n    x\n}\n"
+    let inst = instrument_source("app.blood", src, "probe")
+    assert inst.check.ok
+    let ing = ingest_probe_log(inst.manifest, "cov:app.blood:3\n")
+    assert ing.check.ok
+    let cov = ing.coverage
+    assert expect_near(cov.percent("app.blood"), 50.0, 0.001, "half").ok
+    // Manual hits on non-executable lines and denominator games
+    // cannot move instrumented coverage.
+    cov.hit("app.blood", 1)
+    cov.hit("app.blood", 2)
+    cov.declare("app.blood", 1)
+    cov.declare("app.blood", 1000)
+    assert cov.lines_hit("app.blood") == 1
+    assert cov.lines_total("app.blood") == 2
+    cov.branch_at("app.blood", 1, true)
+    assert expect_near(cov.branch_percent("app.blood"), 0.0, 0.001, "phantom branch").ok
+    // Merging manual coverage in does not launder it.
+    cov.merge(manual)
+    assert cov.lines_hit("app.blood") == 1
+    assert cov.gate_instrumented(50.0, 1).ok
+    // Merging instrumented into manual does not upgrade the manual.
+    let manual2 = Coverage.new()
+    manual2.declare("app.blood", 2)
+    manual2.merge(cov)
+    assert !manual2.is_instrumented("app.blood")
+    assert !manual2.gate_instrumented(0.0, 1).ok
+    // A different source revision (different digest) does not merge.
+    let inst2 = instrument_source("app.blood", "namespace app\nfn f() -> u64 {\n    let x = 2\n    x\n}\n", "probe")
+    let ing2 = ingest_probe_log(inst2.manifest, "cov:app.blood:3\ncov:app.blood:4\n")
+    assert ing2.check.ok
+    cov.merge(ing2.coverage)
+    assert cov.lines_hit("app.blood") == 1
+    // Same-digest runs merge and duplicate() preserves provenance.
+    let ing3 = ingest_probe_log(inst.manifest, "cov:app.blood:4\n")
+    cov.merge(ing3.coverage)
+    assert cov.lines_hit("app.blood") == 2
+    let copy = cov.duplicate()
+    assert copy.is_instrumented("app.blood")
+    assert copy.gate_instrumented(100.0, 1).ok
+}
+
+fn vec_u64_1(a: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    out.push(a)
+    out
+}
+
+fn vec_u64_3(a: u64, b: u64, c: u64) -> Vec<u64> {
+    let out = vec_u64_1(a)
+    out.push(b)
+    out.push(c)
+    out
+}
+
+fn vec_u64_4(a: u64, b: u64, c: u64, d: u64) -> Vec<u64> {
+    let out = vec_u64_3(a, b, c)
+    out.push(d)
+    out
+}
+
+fn vec_u64_2(a: u64, b: u64) -> Vec<u64> {
+    let out = vec_u64_1(a)
+    out.push(b)
+    out
+}
