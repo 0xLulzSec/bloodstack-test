@@ -82,6 +82,13 @@ fn valid_snapshot_name(name: str) -> bool {
     if name.is_empty() { return false }
     if name != name.trim() { return false }
     if name.contains("\n") || name.contains("\r") { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return false }
+        i = i + 1
+    }
     true
 }
 
@@ -284,28 +291,40 @@ pub fn diff_lines(expected: str, actual: str) -> str {
     let i = ctx_from
     loop {
         if i >= prefix { break }
-        buf.push_str("  ${a[i]}\n")
+        buf.push_str("  ${one_line(a[i])}\n")
         i = i + 1
     }
     let j = prefix
+    let shown: u64 = 0
     loop {
         if j >= a.len() - suffix { break }
-        buf.push_str("- ${a[j]}\n")
+        if shown >= 100 {
+            buf.push_str("- ... (${a.len() - suffix - j} more removed line(s) truncated)\n")
+            break
+        }
+        buf.push_str("- ${one_line(a[j])}\n")
         j = j + 1
+        shown = shown + 1
     }
     let k = prefix
+    shown = 0
     loop {
         if k >= b.len() - suffix { break }
-        buf.push_str("+ ${b[k]}\n")
+        if shown >= 100 {
+            buf.push_str("+ ... (${b.len() - suffix - k} more added line(s) truncated)\n")
+            break
+        }
+        buf.push_str("+ ${one_line(b[k])}\n")
         k = k + 1
+        shown = shown + 1
     }
     let m: u64 = 0
     loop {
         if m >= suffix || m >= 2 { break }
-        buf.push_str("  ${a[a.len() - suffix + m]}\n")
+        buf.push_str("  ${one_line(a[a.len() - suffix + m])}\n")
         m = m + 1
     }
-    let out = buf.to_str() ?? ""
+    let out = buf.to_str() ?? "<invalid-utf8>"
     if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out }
 }
 
@@ -373,7 +392,7 @@ pub fn Snapshots.serialize(s: Snapshots) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 // Parse a serialized document. Malformed input is never silently

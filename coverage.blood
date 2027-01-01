@@ -1,14 +1,21 @@
 namespace bloodstack_test
 
-// Coverage recording and reporting model.
+// Coverage: real source instrumentation plus a declared model.
 //
-// Coverage is fed explicitly: declare(file, total_lines) registers a
-// file, hit(file, line) records an executed line (from instrumentation
-// points, a runner, or a test double), and branch_at(file, line,
-// taken) records one identified branch outcome. This is a MODEL, not
-// a measurement: nothing here instruments code, and a percent is only
-// as honest as the hits fed in. What the model does guarantee is that
-// it cannot report success vacuously:
+// instrument_source() (below) rewrites Blood source with a probe
+// before every executable statement-start line; running the result
+// emits a probe log, and ingest_probe_log() folds it back bound to
+// the manifest (source digest + executable-line set) of the exact
+// source instrumented, failing closed on any forged/foreign/
+// non-executable probe. gate_instrumented() accepts only that
+// measured coverage.
+//
+// The older declared model remains for branch outcomes and test
+// doubles: declare(file, total_lines) registers a file, hit(file,
+// line) records an executed line, branch_at(file, line, taken)
+// records one identified branch outcome. A declared percent is only
+// as honest as the hits fed in, and it can never satisfy
+// gate_instrumented(). Both forms guarantee no vacuous success:
 //
 // - no declared lines (or an undeclared file) is 0.0%, never 100.0;
 // - gate() fails on an empty model even for a 0% minimum;
@@ -28,6 +35,8 @@ pub struct FileCoverage {
     priv hit_lines: Vec<u64>
     priv branch_keys: Vec<str>
     priv branch_seq: u64
+    priv executable: Vec<u64>
+    priv digest: str
 }
 
 pub struct Coverage {
@@ -48,6 +57,8 @@ fn empty_file(file: str) -> FileCoverage {
         hit_lines: Vec.new<u64>(),
         branch_keys: Vec.new<str>(),
         branch_seq: 0,
+        executable: Vec.new<u64>(),
+        digest: "".clone(),
     }
 }
 
@@ -66,6 +77,7 @@ fn max_hit_line(entry: FileCoverage) -> u64 {
 // a hostile or mistaken total (e.g. 10^12) must not turn a report
 // into an unbounded allocation. Real files are far below this.
 pub const MAX_COVERAGE_LINES: u64 = 1000000
+pub const MAX_COVERAGE_FILES: u64 = 10000
 
 // Register a file. Re-declaring may only grow the total, and never
 // below the highest line already hit. Totals above
@@ -77,12 +89,16 @@ pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
     let total_lines = if total_lines > MAX_COVERAGE_LINES { MAX_COVERAGE_LINES } else { total_lines }
     if c.files.contains(file) {
         let entry = c.files.lookup(file) ?? empty_file(file)
+        // Instrumented denominator is bound to the source digest:
+        // manual re-declaring can neither shrink nor grow it.
+        if !entry.digest.is_empty() { return }
         let floor = max_hit_line(entry)
         let grown = if total_lines > entry.total_lines { total_lines } else { entry.total_lines }
         entry.total_lines = if grown > floor { grown } else { floor }
         c.files.insert(file.clone(), entry)
         return
     }
+    if c.order.len() >= MAX_COVERAGE_FILES { return }
     c.order.push(file.clone())
     c.files.insert(file.clone(), FileCoverage {
             file: file.clone(),
@@ -92,6 +108,8 @@ pub fn Coverage.declare(mut c: Coverage, file: str, total_lines: u64) {
             hit_lines: Vec.new<u64>(),
             branch_keys: Vec.new<str>(),
             branch_seq: 0,
+            executable: Vec.new<u64>(),
+            digest: "".clone(),
     })
 }
 
@@ -102,6 +120,9 @@ pub fn Coverage.hit(mut c: Coverage, file: str, line: u64) {
     if !c.files.contains(file) { return }
     let entry = c.files.lookup(file) ?? empty_file(file)
     if line == 0 || line > entry.total_lines { return }
+    // Instrumented files count only executable lines: a manual hit
+    // on a comment/blank/declaration line proves nothing.
+    if !entry.digest.is_empty() && !contains_u64(entry.executable, line) { return }
     let i: u64 = 0
     loop {
         if i >= entry.hit_lines.len() { break }
@@ -136,6 +157,7 @@ fn Coverage.record_branch_key(mut c: Coverage, file: str, key: str, taken: bool)
         if entry.branch_keys[i] == key { return }
         i = i + 1
     }
+    if entry.branches_total >= MAX_COVERAGE_LINES { return }
     entry.branch_keys.push(key.clone())
     entry.branches_total = entry.branches_total + 1
     if taken { entry.branches_taken = entry.branches_taken + 1 }
@@ -149,6 +171,8 @@ pub fn Coverage.branch_at(mut c: Coverage, file: str, line: u64, taken: bool) {
     // nothing, so a phantom branch cannot satisfy gate_full's
     // branch minimum for a file that has no such line.
     if line == 0 || line > c.lines_total(file) { return }
+    let entry = c.files.lookup(file) ?? empty_file(file)
+    if !entry.digest.is_empty() && !contains_u64(entry.executable, line) { return }
     c.record_branch_key(file, "at:${line}:${taken}", taken)
 }
 
@@ -185,7 +209,10 @@ pub fn Coverage.lines_hit(c: Coverage, file: str) -> u64 {
 pub fn Coverage.lines_total(c: Coverage, file: str) -> u64 {
     let entry = c.files.lookup(file)
     if entry is .None { return 0 }
-    (entry ?? empty_file(file)).total_lines
+    let e = entry ?? empty_file(file)
+    // Instrumented percent is over executable lines, not raw lines.
+    if !e.digest.is_empty() { return e.executable.len() }
+    e.total_lines
 }
 
 pub fn Coverage.total_lines(c: Coverage) -> u64 {
@@ -251,6 +278,17 @@ pub fn Coverage.uncovered(c: Coverage, file: str) -> Vec<u64> {
     let entry = c.files.lookup(file)
     if entry is .None { return out }
     let e = entry ?? empty_file(file)
+    if !e.digest.is_empty() {
+        let ei: u64 = 0
+        loop {
+            if ei >= e.executable.len() { break }
+            if !contains_u64(e.hit_lines, e.executable[ei]) {
+                out.push(e.executable[ei])
+            }
+            ei = ei + 1
+        }
+        return out
+    }
     let line: u64 = 1
     loop {
         if line > e.total_lines { break }
@@ -277,6 +315,26 @@ pub fn Coverage.merge(mut c: Coverage, other: Coverage) {
         if i >= other.order.len() { break }
         let file = other.order[i]
         let entry = other.files.lookup(file) ?? empty_file(file)
+        // Never launder across provenance: manual coverage does not
+        // merge into an instrumented file, instrumented coverage
+        // does not merge into a manual file, and instrumented runs
+        // of different source digests do not merge at all. An
+        // instrumented file merging into an absent slot keeps its
+        // digest and executable set (so duplicate() preserves it).
+        if c.files.contains(file) {
+            let mine0 = c.files.lookup(file) ?? empty_file(file)
+            if mine0.digest != entry.digest {
+                i = i + 1
+                continue
+            }
+            if !entry.digest.is_empty()
+                && join_u64(mine0.executable, ",") != join_u64(entry.executable, ",") {
+                i = i + 1
+                continue
+            }
+        } else if !entry.digest.is_empty() {
+            c.declare_instrumented(file, entry.digest, entry.executable)
+        }
         if !c.files.contains(file) { c.declare(file, entry.total_lines) }
         if entry.total_lines > c.lines_total(file) { c.declare(file, entry.total_lines) }
         let j: u64 = 0
@@ -383,12 +441,23 @@ pub fn Coverage.report(c: Coverage) -> str {
         buf.push_str("${one_line(file)}: ${format_percent(c.percent(file))}% lines (${c.lines_hit(file)}/${c.lines_total(file)}), ${format_percent(c.branch_percent(file))}% branches\n")
         let uncovered = c.uncovered(file)
         if !uncovered.is_empty() {
-            buf.push_str("  uncovered: ${join_u64(uncovered, ", ")}\n")
+            if uncovered.len() > 100 {
+                let head = Vec.new<u64>()
+                let hi: u64 = 0
+                loop {
+                    if hi >= 100 { break }
+                    head.push(uncovered[hi])
+                    hi = hi + 1
+                }
+                buf.push_str("  uncovered: ${join_u64(head, ", ")}, ... (${uncovered.len() - 100} more)\n")
+            } else {
+                buf.push_str("  uncovered: ${join_u64(uncovered, ", ")}\n")
+            }
         }
         i = i + 1
     }
     buf.push_str("overall: ${format_percent(c.overall_percent())}%\n")
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 fn join_u64(values: Vec<u64>, sep: str) -> str {
@@ -415,7 +484,7 @@ pub fn Coverage.report_json(c: Coverage) -> str {
         i = i + 1
     }
     buf.push_str("]}")
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 fn branch_taken_of(c: Coverage, file: str) -> u64 {
@@ -461,5 +530,618 @@ fn json_escape(text: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
+}
+
+// ---------- real instrumentation (source-to-source) ----------
+//
+// instrument_source() rewrites Blood source, inserting one probe
+// statement immediately before every executable statement-start line
+// inside a function/test body:
+//
+//     <probe_sink>("cov:<file>:<original-line>")
+//
+// The sink is caller-supplied (a plain identifier or dotted path) so
+// its effects match the instrumented code and it must not raise an
+// unhandled failure at the probe site (handle errors inside the
+// sink): a sink that writes to stdout needs { std.sys.Stdio }
+// wherever it is called, a pure sink can record into a captured
+// structure. Running the instrumented
+// program therefore emits a probe log that is measured, not declared.
+// ingest_probe_log() folds that log back against the manifest
+// instrument_source() produced for the exact original source
+// (digest + executable-line set) and fails closed as a whole on any
+// line that is not a well-formed probe for an executable line of
+// that file: a forged, stale, or hand-written log entry for a
+// comment/blank/declaration/non-existent line poisons the ingest
+// instead of inflating the percent. Coverage built this way is
+// marked instrumented; gate_instrumented() refuses manually
+// declared coverage, manual hits on non-executable lines count
+// nothing, re-declaring cannot shrink the executable denominator,
+// and merging manual or different-digest coverage into an
+// instrumented file is skipped rather than laundered.
+//
+// Fail-closed limits of the transformer (it refuses, never guesses):
+// one-line function bodies, match arms (`=>`), block comments,
+// unterminated strings, nested quotes inside string interpolation,
+// unbalanced braces, sources without a leading namespace, already
+// instrumented sources, and sources with no executable lines are
+// rejected with a failing Check and empty output. Continuation lines
+// of a multi-line statement are not separate executable lines: the
+// statement-start probe covers them. Branch outcomes are not
+// instrumented; branch_at() remains a declared model and
+// gate_instrumented() gates lines only. The digest is a
+// non-cryptographic FNV pair: it binds a log to a source revision
+// against accidents and stale logs, it is not an attestation that a
+// log was produced by running the program.
+
+pub const MAX_INSTRUMENT_SOURCE_BYTES: u64 = 1048576
+pub const MAX_PROBE_LOG_LINES: u64 = 1000000
+
+pub struct InstrumentedSource {
+    pub check: Check
+    pub source: str
+    pub manifest: str
+    priv file: str
+    priv digest: str
+    priv executable: Vec<u64>
+}
+
+pub struct ProbeIngest {
+    pub check: Check
+    pub coverage: Coverage
+}
+
+pub fn InstrumentedSource.executable_lines(s: InstrumentedSource) -> Vec<u64> {
+    s.executable.clone()
+}
+
+pub fn InstrumentedSource.digest(s: InstrumentedSource) -> str {
+    s.digest.clone()
+}
+
+pub fn InstrumentedSource.file(s: InstrumentedSource) -> str {
+    s.file.clone()
+}
+
+// The exact probe-log line a sink should emit for one hit.
+pub fn coverage_probe_line(file: str, line: u64) -> str {
+    "cov:${file}:${line}"
+}
+
+fn instrument_fail(message: str) -> InstrumentedSource {
+    InstrumentedSource {
+        check: check_fail(message),
+        source: "".clone(),
+        manifest: "".clone(),
+        file: "".clone(),
+        digest: "".clone(),
+        executable: Vec.new<u64>(),
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+// A probe sink must be a plain identifier or dotted path: anything
+// else (call syntax, operators, quotes, whitespace) could inject
+// arbitrary code into every instrumented line.
+fn valid_probe_sink(sink: str) -> bool {
+    if sink.is_empty() || sink.len() > 128 { return false }
+    if !is_ident_byte(sink.byte(0)) { return false }
+    let prev_dot = false
+    let i: u64 = 1
+    loop {
+        if i >= sink.len() { break }
+        let b = sink.byte(i)
+        if b == 46 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else if is_ident_byte(b) || is_digit_byte(b) {
+            prev_dot = false
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    !prev_dot
+}
+
+// File names land inside probe string literals and manifest/log
+// lines, so quotes, backslashes, colons, whitespace and control
+// bytes are refused instead of escaped into ambiguity.
+fn valid_coverage_file(file: str) -> bool {
+    if file.is_empty() || file.len() > 256 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= file.len() { break }
+        let b = file.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 39 || b == 58 || b == 92 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn hex64(value: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let shift: u64 = 60
+    loop {
+        buf.push_str(hex_digit((value >> shift) & 15))
+        if shift == 0 { break }
+        shift = shift - 4
+    }
+    buf.to_str() ?? "<invalid-utf8>"
+}
+
+// Two FNV variants over the exact source bytes (see header: binding,
+// not attestation).
+@overflow(wrap)
+fn source_digest(source: str) -> str {
+    let a: u64 = 14695981039346656037
+    let b: u64 = 1099511628211
+    let i: u64 = 0
+    loop {
+        if i >= source.len() { break }
+        let byte = source.byte(i).to_u64()
+        a = (a ^ byte) * 1099511628211
+        b = (b * 1099511628211) ^ byte
+        i = i + 1
+    }
+    "${hex64(a)}${hex64(b)}"
+}
+
+fn cov_split_lines(text: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > text.len() { break }
+        if i == text.len() || text.byte(i) == 10 {
+            let end = if i > start && text.byte(i - 1) == 13 { i - 1 } else { i }
+            if !(i == text.len() && start == i && !lines.is_empty()) {
+                lines.push(text[start..end].clone())
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    lines
+}
+
+fn trim_line(line: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= line.len() { break }
+        let b = line.byte(start)
+        if b != 32 && b != 9 { break }
+        start = start + 1
+    }
+    let end = line.len()
+    loop {
+        if end <= start { break }
+        let b = line.byte(end - 1)
+        if b != 32 && b != 9 && b != 13 { break }
+        end = end - 1
+    }
+    line[start..end].clone()
+}
+
+fn indent_of(line: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= line.len() { break }
+        let b = line.byte(i)
+        if b != 32 && b != 9 { break }
+        i = i + 1
+    }
+    line[0..i].clone()
+}
+
+// Strip string literals and // comments for structural scanning.
+// Returns "" with ok=false on an unterminated string or a block
+// comment, which the transformer refuses rather than misreads.
+fn code_of(line: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= line.len() { break }
+        let b = line.byte(i)
+        if b == 47 && i + 1 < line.len() && line.byte(i + 1) == 47 { break }
+        if b == 47 && i + 1 < line.len() && line.byte(i + 1) == 42 {
+            return "\u{1}block-comment".clone()
+        }
+        if b == 34 {
+            i = i + 1
+            let closed = false
+            loop {
+                if i >= line.len() { break }
+                let c = line.byte(i)
+                if c == 92 {
+                    i = i + 2
+                } else if c == 34 {
+                    closed = true
+                    i = i + 1
+                    break
+                } else {
+                    i = i + 1
+                }
+            }
+            if !closed { return "\u{1}unterminated-string".clone() }
+            buf.push_str("\"\"")
+        } else {
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    buf.to_str() ?? "<invalid-utf8>"
+}
+
+fn count_byte(text: str, want: u8) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == want { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+fn starts_word(text: str, word: str) -> bool {
+    if !text.starts_with(word) { return false }
+    if text.len() == word.len() { return true }
+    let b = text.byte(word.len())
+    b == 32 || b == 9 || b == 40 || b == 123
+}
+
+fn is_decl_start(code: str) -> bool {
+    starts_word(code, "struct") || starts_word(code, "enum")
+        || starts_word(code, "trait") || starts_word(code, "impl")
+        || starts_word(code, "interface") || starts_word(code, "pub struct")
+        || starts_word(code, "pub enum") || starts_word(code, "pub trait")
+        || starts_word(code, "pub impl") || starts_word(code, "pub interface")
+}
+
+fn is_fn_start(code: str) -> bool {
+    starts_word(code, "fn") || starts_word(code, "pub fn")
+        || starts_word(code, "test")
+}
+
+fn ends_continuation(code: str) -> bool {
+    if code.is_empty() { return false }
+    let b = code.byte(code.len() - 1)
+    b == 44 || b == 40 || b == 91 || b == 43 || b == 45 || b == 42
+        || b == 47 || b == 37 || b == 61 || b == 60 || b == 62
+        || b == 38 || b == 124 || b == 46 || b == 58
+}
+
+pub fn instrument_source(file: str, source: str, probe_sink: str) -> InstrumentedSource {
+    if !valid_coverage_file(file) {
+        return instrument_fail("instrument: file name is empty or contains quote/colon/whitespace/control bytes")
+    }
+    if !valid_probe_sink(probe_sink) {
+        return instrument_fail("instrument: probe sink must be a plain identifier or dotted path")
+    }
+    if source.is_empty() || source.len() > MAX_INSTRUMENT_SOURCE_BYTES {
+        return instrument_fail("instrument: source is empty or over MAX_INSTRUMENT_SOURCE_BYTES")
+    }
+    if source.contains("bloodstack-coverage:instrumented") {
+        return instrument_fail("instrument: source is already instrumented")
+    }
+    let lines = cov_split_lines(source)
+    if lines.len() > MAX_COVERAGE_LINES {
+        return instrument_fail("instrument: source has more than MAX_COVERAGE_LINES lines")
+    }
+    let executable = Vec.new<u64>()
+    let out = std.bytes.Bytes.new()
+    // Brace-context stack: 1 = function/test body, 2 = declaration
+    // body (struct/enum/...), 3 = plain block. A line is executable
+    // only inside a function context.
+    let stack = Vec.new<u64>()
+    let saw_namespace = false
+    let prev_continuation = false
+    let li: u64 = 0
+    loop {
+        if li >= lines.len() { break }
+        let line = lines[li]
+        let lineno = li + 1
+        let trimmed = trim_line(line)
+        let code = trim_line(code_of(line))
+        if code.starts_with("\u{1}") {
+            return instrument_fail("instrument: line ${lineno}: ${code[1..code.len()]} is not supported (fail-closed)")
+        }
+        if !saw_namespace && !trimmed.is_empty() && !trimmed.starts_with("//") {
+            if !starts_word(trimmed, "namespace") {
+                return instrument_fail("instrument: first declaration must be namespace (line ${lineno})")
+            }
+            saw_namespace = true
+            out.push_str("${line}\n")
+            out.push_str("// bloodstack-coverage:instrumented file=${file} sink=${probe_sink}\n")
+            li = li + 1
+            continue
+        }
+        // A sink defined in the instrumented source would probe
+        // itself recursively; the sink must live outside it.
+        if code.starts_with("fn ${probe_sink}(")
+            || code.starts_with("pub fn ${probe_sink}(") {
+            return instrument_fail("instrument: line ${lineno}: probe sink is defined in the instrumented source (it would probe itself); define it in another file")
+        }
+        if code.contains("=>") {
+            return instrument_fail("instrument: line ${lineno}: match arms (=>) are not instrumented (fail-closed)")
+        }
+        let depth = stack.len()
+        let in_fn = false
+        let si: u64 = 0
+        loop {
+            if si >= stack.len() { break }
+            if stack[si] == 1 { in_fn = true }
+            si = si + 1
+        }
+        let innermost_decl = depth > 0 && stack[depth - 1] == 2
+        let first = if code.is_empty() { 0 } else { code.byte(0) }
+        let is_code = !code.is_empty()
+        let executable_line = is_code && in_fn && !innermost_decl
+            && !prev_continuation
+            && first != 125 && first != 41 && first != 93 && first != 44
+            && first != 46
+            && !starts_word(code, "else")
+        if executable_line {
+            executable.push(lineno)
+            out.push_str("${indent_of(line)}${probe_sink}(\"cov:${file}:${lineno}\")\n")
+        }
+        out.push_str("${line}\n")
+        // One-line function bodies hide executable code on the
+        // signature line, where no probe can be inserted.
+        if is_fn_start(code) && code.contains("{") {
+            let after = code_of(line)
+            let brace_at = last_index_of_byte(after, 123)
+            let rest = trim_line(after[brace_at + 1..after.len()].clone())
+            if !rest.is_empty() && rest != "}" {
+                return instrument_fail("instrument: line ${lineno}: one-line function body is not instrumented; split it (fail-closed)")
+            }
+        }
+        // Update the brace stack in byte order.
+        let kind = if is_fn_start(code) {
+            1
+        } else if depth == 0 && is_decl_start(code) {
+            2
+        } else if innermost_decl && is_fn_start(code) {
+            1
+        } else {
+            3
+        }
+        let ci: u64 = 0
+        loop {
+            if ci >= code.len() { break }
+            let b = code.byte(ci)
+            if b == 123 {
+                stack.push(kind)
+            } else if b == 125 {
+                if stack.is_empty() {
+                    return instrument_fail("instrument: line ${lineno}: unbalanced closing brace")
+                }
+                let drop = stack.pop() ?? 0
+            }
+            ci = ci + 1
+        }
+        if is_code {
+            prev_continuation = ends_continuation(code)
+        }
+        li = li + 1
+    }
+    if !saw_namespace {
+        return instrument_fail("instrument: source has no namespace declaration")
+    }
+    if !stack.is_empty() {
+        return instrument_fail("instrument: unbalanced braces at end of source")
+    }
+    if executable.is_empty() {
+        return instrument_fail("instrument: no executable lines (vacuous instrumentation proves nothing)")
+    }
+    let digest = source_digest(source)
+    let joined = join_u64(executable, ",")
+    let manifest = "bloodstack-coverage-manifest v1\nfile: ${file}\ndigest: ${digest}\nlines: ${joined}\n"
+    InstrumentedSource {
+        check: check_pass(),
+        source: out.to_str() ?? "<invalid-utf8>",
+        manifest: manifest,
+        file: file.clone(),
+        digest: digest,
+        executable: executable,
+    }
+}
+
+fn last_index_of_byte(text: str, want: u8) -> u64 {
+    let found = text.len()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        if text.byte(i) == want { found = i }
+        i = i + 1
+    }
+    found
+}
+
+fn parse_u64_strict(text: str) -> u64 {
+    // 0 means invalid: line numbers and counts here are >= 1, and a
+    // leading zero is a forged/ambiguous form, not a probe.
+    if text.is_empty() || text.len() > 18 { return 0 }
+    if text.len() > 1 && text.byte(0) == 48 { return 0 }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if !is_digit_byte(b) { return 0 }
+        value = value * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    value
+}
+
+fn ingest_fail(message: str) -> ProbeIngest {
+    ProbeIngest { check: check_fail(message), coverage: Coverage.new() }
+}
+
+// Fold a probe log emitted by instrumented code back into Coverage,
+// bound to the manifest of the exact source that was instrumented.
+// Any malformed, foreign, or non-executable probe line fails the
+// whole ingest (empty coverage), so a doctored log cannot keep its
+// honest prefix and add forged hits.
+pub fn ingest_probe_log(manifest: str, log: str) -> ProbeIngest {
+    let mlines = cov_split_lines(manifest)
+    if mlines.len() != 4 || mlines[0] != "bloodstack-coverage-manifest v1" {
+        return ingest_fail("probe ingest: manifest header is not bloodstack-coverage-manifest v1")
+    }
+    if !mlines[1].starts_with("file: ") || !mlines[2].starts_with("digest: ")
+        || !mlines[3].starts_with("lines: ") {
+        return ingest_fail("probe ingest: manifest is malformed")
+    }
+    let file = mlines[1][6..mlines[1].len()].clone()
+    let digest = mlines[2][8..mlines[2].len()].clone()
+    if !valid_coverage_file(file) {
+        return ingest_fail("probe ingest: manifest file name is invalid")
+    }
+    if digest.len() != 32 {
+        return ingest_fail("probe ingest: manifest digest is malformed")
+    }
+    let di: u64 = 0
+    loop {
+        if di >= digest.len() { break }
+        let b = digest.byte(di)
+        if !is_digit_byte(b) && !(b >= 97 && b <= 102) {
+            return ingest_fail("probe ingest: manifest digest is malformed")
+        }
+        di = di + 1
+    }
+    let executable = Vec.new<u64>()
+    let parts = split_csv(mlines[3][7..mlines[3].len()].clone())
+    let pi: u64 = 0
+    loop {
+        if pi >= parts.len() { break }
+        let line = parse_u64_strict(parts[pi])
+        if line == 0 || line > MAX_COVERAGE_LINES {
+            return ingest_fail("probe ingest: manifest executable line is invalid")
+        }
+        if !executable.is_empty() && line <= executable[executable.len() - 1] {
+            return ingest_fail("probe ingest: manifest executable lines must be strictly increasing")
+        }
+        executable.push(line)
+        pi = pi + 1
+    }
+    if executable.is_empty() {
+        return ingest_fail("probe ingest: manifest declares no executable lines (vacuous)")
+    }
+    let coverage = Coverage.new()
+    coverage.declare_instrumented(file, digest, executable)
+    let log_lines = cov_split_lines(log)
+    if log_lines.len() > MAX_PROBE_LOG_LINES {
+        return ingest_fail("probe ingest: probe log is over MAX_PROBE_LOG_LINES")
+    }
+    let prefix = "cov:${file}:"
+    let seen_any = false
+    let li: u64 = 0
+    loop {
+        if li >= log_lines.len() { break }
+        let entry = log_lines[li]
+        if !entry.is_empty() {
+            if !entry.starts_with(prefix) {
+                return ingest_fail("probe ingest: log line ${li + 1} is not a probe for ${file} (forged or foreign log)")
+            }
+            let line = parse_u64_strict(entry[prefix.len()..entry.len()].clone())
+            if line == 0 || !contains_u64(executable, line) {
+                return ingest_fail("probe ingest: log line ${li + 1} probes non-executable line ${line} of ${file}")
+            }
+            coverage.hit(file, line)
+            seen_any = true
+        }
+        li = li + 1
+    }
+    if !seen_any {
+        return ingest_fail("probe ingest: probe log is empty (nothing was measured)")
+    }
+    ProbeIngest { check: check_pass(), coverage: coverage }
+}
+
+fn split_csv(text: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    if text.is_empty() { return parts }
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > text.len() { break }
+        if i == text.len() || text.byte(i) == 44 {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    parts
+}
+
+fn contains_u64(values: Vec<u64>, want: u64) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        if values[i] == want { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Instrumented gate: like gate(), but every declared file must be
+// instrumented coverage bound to a source digest. Manually declared
+// hits can never satisfy it, however high their percent.
+pub fn Coverage.gate_instrumented(c: Coverage, minimum: f64, minimum_files: u64) -> Check {
+    if minimum_files == 0 || c.file_count() < minimum_files {
+        return check_fail("coverage gate: expected at least ${minimum_files} instrumented file(s), got ${c.file_count()}")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= c.order.len() { break }
+        let entry = c.files.lookup(c.order[i]) ?? empty_file(c.order[i])
+        if entry.digest.is_empty() || entry.executable.is_empty() {
+            return check_fail("coverage gate: ${one_line(c.order[i])} is not instrumented coverage (manual hits prove nothing here)")
+        }
+        i = i + 1
+    }
+    c.gate(minimum)
+}
+
+pub fn Coverage.is_instrumented(c: Coverage, file: str) -> bool {
+    let entry = c.files.lookup(file)
+    if entry is .None { return false }
+    let e = entry ?? empty_file(file)
+    !e.digest.is_empty() && !e.executable.is_empty()
+}
+
+pub fn Coverage.executable_total(c: Coverage, file: str) -> u64 {
+    let entry = c.files.lookup(file)
+    if entry is .None { return 0 }
+    (entry ?? empty_file(file)).executable.len()
+}
+
+fn Coverage.declare_instrumented(mut c: Coverage, file: str, digest: str, executable: Vec<u64>) {
+    if c.files.contains(file) { return }
+    if c.order.len() >= MAX_COVERAGE_FILES { return }
+    let total = executable[executable.len() - 1]
+    c.order.push(file.clone())
+    c.files.insert(file.clone(), FileCoverage {
+            file: file.clone(),
+            total_lines: total,
+            branches_total: 0,
+            branches_taken: 0,
+            hit_lines: Vec.new<u64>(),
+            branch_keys: Vec.new<str>(),
+            branch_seq: 0,
+            executable: executable.clone(),
+            digest: digest.clone(),
+    })
 }

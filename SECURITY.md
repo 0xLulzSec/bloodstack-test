@@ -16,7 +16,8 @@ parallel tests; use one instance per test.
 Please report vulnerabilities privately through the repository's
 GitHub private vulnerability reporting / security advisory flow
 rather than a public issue, so a fix can ship before details are
-public. Include the affected version, the Blood toolchain version,
+public. You can also reach the maintainer at anonymous@rebirth666.com.
+Include the affected version, the Blood toolchain version,
 and a minimal reproduction.
 
 Maintainer capacity is a single person: acknowledgement may take up

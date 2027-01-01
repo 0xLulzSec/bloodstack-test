@@ -228,6 +228,21 @@ pub fn expect_vec_eq_i64(actual: Vec<i64>, expected: Vec<i64>, label: str) -> Ch
     check_pass()
 }
 
+pub fn expect_vec_eq_u64(actual: Vec<u64>, expected: Vec<u64>, label: str) -> Check {
+    if actual.len() != expected.len() {
+        return check_fail("${label}: expected ${expected.len()} items, got ${actual.len()} items")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= actual.len() { break }
+        if actual[i] != expected[i] {
+            return check_fail("${label}: item ${i} expected ${expected[i]}, got ${actual[i]}")
+        }
+        i = i + 1
+    }
+    check_pass()
+}
+
 pub fn expect_vec_contains_str(actual: Vec<str>, needle: str, label: str) -> Check {
     let i: u64 = 0
     loop {
@@ -326,7 +341,7 @@ fn one_line(text: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 pub fn Suite.passed_count(s: Suite) -> u64 { s.passed }
@@ -498,7 +513,7 @@ pub fn Suite.report(s: Suite) -> str {
         buf.push_str("FAIL unclosed group(s): ${one_line(std.text.join(s.groups, " > "))}\n")
     }
     buf.push_str("${s.passed} passed, ${s.failed} failed, ${s.skipped} skipped, ${s.filtered} filtered\n")
-    buf.to_str() ?? ""
+    buf.to_str() ?? "<invalid-utf8>"
 }
 
 // ---------- fixtures ----------
