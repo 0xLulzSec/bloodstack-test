@@ -1,7 +1,7 @@
 /// Testing framework in pure Blood: assertions, suites, fixtures, mocks and spies, snapshots, seeded property-based checks, an HTTP test client model, and a coverage report model.
 Package {
     name: "bloodstack_test"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     deps: []
 }
